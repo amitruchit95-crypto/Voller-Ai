@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and Voller+ AI preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "displayName": { "type": "string", "description": "User display name (1-80 chars)." },
+        "email": { "type": "string", "description": "Optional user email address." },
+        "photoUrl": { "type": "string", "description": "Optional profile avatar URL." },
+        "voiceId": { "type": "string", "enum": ["nova", "aria", "clara", "orion", "atlas"], "description": "Selected voice profile ID." },
+        "speechRate": { "type": "number", "description": "Speech playback speed multiplier (0.5-2.0)." },
+        "language": { "type": "string", "enum": ["auto", "en", "hi", "gu", "es", "fr"], "description": "Preferred conversation language." },
+        "themeMode": { "type": "string", "enum": ["system", "light", "dark"], "description": "App appearance mode." },
+        "reasoningMode": { "type": "string", "enum": ["balanced", "deep"], "description": "AI thinking depth preference." },
+        "autoScroll": { "type": "boolean", "description": "Auto-scroll chat during response streaming." },
+        "saveHistory": { "type": "boolean", "description": "Persist chat history to Firestore." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "voiceId", "speechRate", "language", "themeMode", "reasoningMode", "autoScroll", "saveHistory", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Workspace folder organizing related conversations with optional custom instructions.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Project title (1-80 chars)." },
+        "description": { "type": "string", "description": "Short project summary (0-300 chars)." },
+        "instructions": { "type": "string", "description": "Optional custom AI instructions for chats in this project (0-2000 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["name", "description", "instructions", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Chat conversation thread belonging to a user.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Conversation title (1-120 chars)." },
+        "projectId": { "type": "string", "description": "Optional Project document ID." },
+        "lastMessagePreview": { "type": "string", "description": "Preview snippet of the most recent message (0-300 chars)." },
+        "messageCount": { "type": "integer", "description": "Total number of messages in the conversation." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["title", "lastMessagePreview", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual user or assistant turn within a conversation.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["user", "model"], "description": "Message sender role." },
+        "content": { "type": "string", "description": "Markdown message body (0-65000 chars)." },
+        "sequence": { "type": "integer", "description": "Monotonic turn sequence index." },
+        "attachmentName": { "type": "string", "description": "Optional attached file display name." },
+        "attachmentType": { "type": "string", "enum": ["document", "image", "video"], "description": "Optional attachment category." },
+        "attachmentId": { "type": "string", "description": "Optional reference to LibraryItem document ID." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["role", "content", "sequence", "createdAt", "updatedAt"]
+    },
+    "LibraryItem": {
+      "title": "LibraryItem",
+      "description": "Metadata record for a user-uploaded document, image, or reel (binary encrypted locally on device).",
+      "type": "object",
+      "properties": {
+        "fileName": { "type": "string", "description": "Uploaded file display name (1-200 chars)." },
+        "mimeType": { "type": "string", "description": "Validated MIME type." },
+        "category": { "type": "string", "enum": ["document", "image", "video"], "description": "Media category." },
+        "sizeBytes": { "type": "integer", "description": "File size in bytes (0-52428800)." },
+        "extractedSummary": { "type": "string", "description": "Extracted text snippet or AI analysis summary (0-4000 chars)." },
+        "localVaultKey": { "type": "string", "description": "Optional encrypted local vault file identifier." },
+        "conversationId": { "type": "string", "description": "Optional conversation where the file was shared." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["fileName", "mimeType", "category", "sizeBytes", "extractedSummary", "createdAt", "updatedAt"]
+    },
+    "ScheduledTask": {
+      "title": "ScheduledTask",
+      "description": "User-created scheduled AI prompt or reminder.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Task title (1-100 chars)." },
+        "prompt": { "type": "string", "description": "AI instruction to execute when triggered (1-2000 chars)." },
+        "scheduleLabel": { "type": "string", "description": "Human-readable schedule time label (1-80 chars)." },
+        "cadence": { "type": "string", "enum": ["once", "daily", "weekly"], "description": "Repeat schedule cadence." },
+        "nextRunAtMillis": { "type": "integer", "description": "Scheduled execution timestamp in epoch milliseconds." },
+        "enabled": { "type": "boolean", "description": "Whether the scheduled task is active." },
+        "lastRunSummary": { "type": "string", "description": "Optional latest AI output summary." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["title", "prompt", "scheduleLabel", "cadence", "nextRunAtMillis", "enabled", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and settings document isolated by Firebase Auth UID."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "User-owned conversation projects."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User-owned chat conversation threads."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Ordered chat messages inside a user conversation."
+    },
+    "/users/{userId}/library/{itemId}": {
+      "schema": { "$ref": "#/entities/LibraryItem" },
+      "description": "Metadata for uploaded documents, images, and reels."
+    },
+    "/users/{userId}/scheduled_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/ScheduledTask" },
+      "description": "Scheduled AI tasks and reminders."
+    }
+  }
+}
