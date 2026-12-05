@@ -57,14 +57,40 @@ private sealed interface MarkdownBlock {
     data object DividerBlock : MarkdownBlock
 }
 
+private val HEADING_REGEX = Regex("^(#{1,3})\\s+(.+)$")
+private val BULLET_REGEX = Regex("^([-*•])\\s+(.+)$")
+private val NUMBERED_REGEX = Regex("^(\\d+\\.)\\s+(.+)$")
+private val LIST_START_REGEX = Regex("^([-*•]|\\d+\\.)\\s+")
+private val INLINE_TOKEN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*\\n]+\\*)")
+private val LATEX_PAREN_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
+private val LATEX_DOLLAR_REGEX = Regex("\\$([^$\\n]+)\\$")
+private val LATEX_FRAC_REGEX = Regex("\\\\frac\\{([^}]+)\\}\\{([^}]+)\\}")
+private val LATEX_SQRT_REGEX = Regex("\\\\sqrt\\{([^}]+)\\}")
+
 @Composable
 fun MarkdownRenderer(
     markdown: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isStreaming: Boolean = false
 ) {
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val codeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val onSurface = MaterialTheme.colorScheme.onSurface
+
+    // Fast path during live streaming: single lightweight Text pass prevents layout shifts & frame drops
+    if (isStreaming) {
+        val streamingAnnotated = remember(markdown, codeBg, onSurface) {
+            parseInlineMarkdown(markdown, codeBg, onSurface)
+        }
+        Text(
+            text = streamingAnnotated,
+            style = MaterialTheme.typography.bodyLarge,
+            color = onSurface,
+            modifier = modifier.fillMaxWidth()
+        )
+        return
+    }
+
+    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
 
     SelectionContainer {
         Column(
@@ -79,21 +105,30 @@ fun MarkdownRenderer(
                             2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                             else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                         }
+                        val annotated = remember(block.text, codeBg, onSurface) {
+                            parseInlineMarkdown(block.text, codeBg, onSurface)
+                        }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = parseInlineMarkdown(block.text, codeBg, onSurface),
+                            text = annotated,
                             style = style,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = onSurface
                         )
                     }
                     is MarkdownBlock.Paragraph -> {
+                        val annotated = remember(block.text, codeBg, onSurface) {
+                            parseInlineMarkdown(block.text, codeBg, onSurface)
+                        }
                         Text(
-                            text = parseInlineMarkdown(block.text, codeBg, onSurface),
+                            text = annotated,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = onSurface
                         )
                     }
                     is MarkdownBlock.BulletItem -> {
+                        val annotated = remember(block.text, codeBg, onSurface) {
+                            parseInlineMarkdown(block.text, codeBg, onSurface)
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -106,9 +141,9 @@ fun MarkdownRenderer(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = parseInlineMarkdown(block.text, codeBg, onSurface),
+                                text = annotated,
                                 style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = onSurface,
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -371,7 +406,7 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
         }
 
         // Headings
-        val headingMatch = Regex("^(#{1,3})\\s+(.+)$").find(trimmed)
+        val headingMatch = HEADING_REGEX.find(trimmed)
         if (headingMatch != null) {
             val level = headingMatch.groupValues[1].length
             blocks.add(MarkdownBlock.Heading(level, headingMatch.groupValues[2]))
@@ -380,13 +415,13 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
         }
 
         // Bullet or numbered list item
-        val bulletMatch = Regex("^([-*•])\\s+(.+)$").find(trimmed)
+        val bulletMatch = BULLET_REGEX.find(trimmed)
         if (bulletMatch != null) {
             blocks.add(MarkdownBlock.BulletItem("•", bulletMatch.groupValues[2]))
             i++
             continue
         }
-        val numMatch = Regex("^(\\d+\\.)\\s+(.+)$").find(trimmed)
+        val numMatch = NUMBERED_REGEX.find(trimmed)
         if (numMatch != null) {
             blocks.add(MarkdownBlock.BulletItem(numMatch.groupValues[1], numMatch.groupValues[2]))
             i++
@@ -400,7 +435,7 @@ private fun parseMarkdownBlocks(input: String): List<MarkdownBlock> {
             val next = lines[i].trim()
             if (next.isEmpty() || next.startsWith("```") || next.startsWith("#") ||
                 next.startsWith("$$") || next.startsWith("\\[") || next.startsWith("|") ||
-                Regex("^([-*•]|\\d+\\.)\\s+").containsMatchIn(next) ||
+                LIST_START_REGEX.containsMatchIn(next) ||
                 next == "---" || next == "***"
             ) {
                 break
@@ -429,9 +464,8 @@ private fun parseInlineMarkdown(
     onSurface: androidx.compose.ui.graphics.Color
 ): AnnotatedString = buildAnnotatedString {
     val prepared = formatInlineLatex(text)
-    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*\\n]+\\*)")
     var lastIndex = 0
-    for (match in tokenRegex.findAll(prepared)) {
+    for (match in INLINE_TOKEN_REGEX.findAll(prepared)) {
         if (match.range.first > lastIndex) {
             append(prepared.substring(lastIndex, match.range.first))
         }
@@ -468,19 +502,20 @@ private fun parseInlineMarkdown(
 }
 
 private fun formatInlineLatex(input: String): String {
-    var result = input.replace(Regex("\\\\\\((.+?)\\\\\\)")) { match ->
+    var result = LATEX_PAREN_REGEX.replace(input) { match ->
         formatLatexMath(match.groupValues[1])
     }
-    result = result.replace(Regex("\\$([^$\\n]+)\\$")) { match ->
+    result = LATEX_DOLLAR_REGEX.replace(result) { match ->
         formatLatexMath(match.groupValues[1])
     }
     return result
 }
 
 private fun formatLatexMath(expr: String): String {
-    return expr
-        .replace(Regex("\\\\frac\\{([^}]+)\\}\\{([^}]+)\\}"), "($1)/($2)")
-        .replace(Regex("\\\\sqrt\\{([^}]+)\\}"), "√($1)")
+    return LATEX_SQRT_REGEX.replace(
+        LATEX_FRAC_REGEX.replace(expr, "($1)/($2)"),
+        "√($1)"
+    )
         .replace("\\times", "×")
         .replace("\\cdot", "·")
         .replace("\\div", "÷")

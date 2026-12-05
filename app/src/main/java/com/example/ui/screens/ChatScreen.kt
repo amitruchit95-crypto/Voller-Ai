@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Folder
@@ -55,12 +59,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
@@ -89,6 +96,7 @@ import com.example.media.AttachmentProcessor
 import com.example.ui.components.MarkdownRenderer
 import com.example.ui.components.StreamingDotsIndicator
 import com.example.ui.components.VollerBrandMark
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun ChatScreen(
@@ -101,10 +109,11 @@ fun ChatScreen(
     pendingAttachments: List<PendingAttachment>,
     uploadProgress: Float?,
     isGenerating: Boolean,
-    streamingText: String,
+    streamingTextFlow: StateFlow<String>,
     autoScroll: Boolean,
     speakingMessageId: String?,
     errorBanner: String?,
+    loadMessageImageBitmap: suspend (ChatMessage) -> Bitmap?,
     onOpenSidebar: () -> Unit,
     onNewChat: () -> Unit,
     onSelectConversation: (String) -> Unit,
@@ -117,6 +126,7 @@ fun ChatScreen(
     onRegenerateLast: () -> Unit,
     onEditMessage: (ChatMessage, String) -> Unit,
     onToggleSpeak: (ChatMessage) -> Unit,
+    onSaveImageToDevice: (ChatMessage) -> Unit,
     onRetryError: () -> Unit,
     onDismissError: () -> Unit,
     onCopyToast: (String) -> Unit
@@ -125,15 +135,31 @@ fun ChatScreen(
     val messages = (messagesState as? UiState.Success)?.data.orEmpty()
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
 
-    // Smooth auto-scroll during generation when enabled
-    LaunchedEffect(messages.size, streamingText.length, isGenerating) {
-        if (autoScroll && (messages.isNotEmpty() || isGenerating)) {
-            val targetIndex = (messages.size + if (isGenerating) 1 else 0).coerceAtLeast(1) - 1
-            try {
-                listState.animateScrollToItem(targetIndex)
-            } catch (_: Exception) {
-            }
+    // Track whether the user is near the bottom so auto-scroll never fights manual scrolling
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
+            layout.totalItemsCount <= 2 || lastVisible >= layout.totalItemsCount - 3
         }
+    }
+
+    // Pin smoothly to bottom anchor ONLY when a new message starts or finishes (never mid-scroll drag)
+    LaunchedEffect(messages.size, isGenerating) {
+        if (autoScroll && (messages.isNotEmpty() || isGenerating) && !listState.isScrollInProgress) {
+            val total = listState.layoutInfo.totalItemsCount
+            val targetIndex = (if (total > 0) total - 1 else messages.size).coerceAtLeast(0)
+            runCatching { listState.scrollToItem(targetIndex) }
+        }
+    }
+
+    // Isolated streaming auto-scroll observer so ChatScreen itself never recomposes on streaming chunks
+    if (isGenerating && autoScroll) {
+        StreamingAutoScrollEffect(
+            streamingTextFlow = streamingTextFlow,
+            listState = listState,
+            isNearBottomProvider = { isNearBottom }
+        )
     }
 
     Column(
@@ -143,7 +169,6 @@ fun ChatScreen(
             .statusBarsPadding()
             .imePadding()
     ) {
-        // Minimal ChatGPT-style Top Bar
         ChatTopBar(
             showSidebarButton = showSidebarButton,
             title = activeConversation?.title ?: stringResource(R.string.brand_wordmark),
@@ -154,43 +179,91 @@ fun ChatScreen(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
-        // Error Banner with Retry
+        // Error Banner with Retry (and one-tap Debug Token copy on DEBUG App Check errors)
         AnimatedVisibility(visible = errorBanner != null) {
+            val clipboard = LocalClipboardManager.current
+            val bannerText = errorBanner.orEmpty()
+            val debugTokenForBanner = if (
+                com.example.BuildConfig.DEBUG &&
+                bannerText.contains("App Check", ignoreCase = true)
+            ) {
+                com.example.firebase.localDebugAppCheckToken
+            } else {
+                null
+            }
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = errorBanner.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Row {
-                        TextButton(onClick = onRetryError) {
-                            Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = bannerText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row {
+                            TextButton(onClick = onRetryError) {
+                                Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer)
+                            }
+                            IconButton(onClick = onDismissError, modifier = Modifier.size(36.dp)) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
-                        IconButton(onClick = onDismissError, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Dismiss error",
-                                tint = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.size(16.dp)
+                    }
+                    if (!debugTokenForBanner.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Debug token: $debugTokenForBanner",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(debugTokenForBanner))
+                                    onCopyToast("App Check debug token copied")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("copy_appcheck_debug_token_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "Copy debug token",
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Copy Token", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Main Content Area (Clean Home or Active Conversation)
+        // Main Content Area
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -214,7 +287,11 @@ fun ChatScreen(
                 ) {
                     itemsIndexed(
                         items = messages,
-                        key = { idx, msg -> msg.id.ifBlank { "msg_${msg.sequence}_$idx" } }
+                        // Stable key across optimistic -> persisted DB upgrades prevents blink & scroll jumps
+                        key = { idx, msg ->
+                            if (msg.sequence > 0L) "${msg.role}_${msg.sequence}"
+                            else msg.id.ifBlank { "msg_$idx" }
+                        }
                     ) { index, message ->
                         val isLastModel = message.role == "model" && index == messages.lastIndex && !isGenerating
                         if (message.role == "user") {
@@ -225,8 +302,10 @@ fun ChatScreen(
                         } else {
                             AssistantMessageItem(
                                 message = message,
-                                showRegenerate = isLastModel,
+                                showRegenerate = isLastModel && message.attachmentType != "image",
                                 isSpeaking = speakingMessageId == message.id,
+                                loadMessageImageBitmap = loadMessageImageBitmap,
+                                onSaveImageToDevice = { onSaveImageToDevice(message) },
                                 onRegenerate = onRegenerateLast,
                                 onToggleSpeak = { onToggleSpeak(message) },
                                 onCopied = { onCopyToast("Copied response") }
@@ -236,8 +315,13 @@ fun ChatScreen(
 
                     if (isGenerating) {
                         item(key = "streaming_assistant") {
-                            StreamingAssistantItem(streamingText = streamingText)
+                            StreamingAssistantItem(streamingTextFlow = streamingTextFlow)
                         }
+                    }
+
+                    // Bottom sentinel ensures scrollToItem pins the BOTTOM of long streaming replies cleanly
+                    item(key = "chat_bottom_anchor") {
+                        Spacer(modifier = Modifier.height(2.dp))
                     }
                 }
             }
@@ -261,7 +345,7 @@ fun ChatScreen(
                 AnimatedVisibility(visible = uploadProgress != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "Encrypting & preparing attachment...",
+                            text = "Preparing attachment...",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -463,6 +547,21 @@ fun ChatScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun StreamingAutoScrollEffect(
+    streamingTextFlow: StateFlow<String>,
+    listState: LazyListState,
+    isNearBottomProvider: () -> Boolean
+) {
+    val streamingText by streamingTextFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(streamingText.length) {
+        if (streamingText.isNotEmpty() && isNearBottomProvider() && !listState.isScrollInProgress) {
+            val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+            runCatching { listState.scrollToItem(lastIdx) }
+        }
     }
 }
 
@@ -694,11 +793,21 @@ private fun AssistantMessageItem(
     message: ChatMessage,
     showRegenerate: Boolean,
     isSpeaking: Boolean,
+    loadMessageImageBitmap: suspend (ChatMessage) -> Bitmap?,
+    onSaveImageToDevice: () -> Unit,
     onRegenerate: () -> Unit,
     onToggleSpeak: () -> Unit,
     onCopied: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    val hasAttachedImage = message.attachmentType == "image" && !message.attachmentId.isNullOrBlank()
+    var imageBitmap by remember(message.attachmentId) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(message.attachmentId) {
+        if (hasAttachedImage) {
+            imageBitmap = loadMessageImageBitmap(message)
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -716,10 +825,81 @@ private fun AssistantMessageItem(
             )
         }
 
-        MarkdownRenderer(
-            markdown = message.content,
-            modifier = Modifier.padding(start = 4.dp)
-        )
+        if (hasAttachedImage) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp)
+            ) {
+                Column {
+                    if (imageBitmap != null) {
+                        Image(
+                            bitmap = imageBitmap!!.asImageBitmap(),
+                            contentDescription = message.content,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Image,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = message.content,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = onSaveImageToDevice,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("save_image_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Download,
+                                contentDescription = stringResource(R.string.cd_save_image),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Save", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        } else {
+            MarkdownRenderer(
+                markdown = message.content,
+                modifier = Modifier.padding(start = 4.dp),
+                isStreaming = false
+            )
+        }
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -740,16 +920,18 @@ private fun AssistantMessageItem(
                 )
             }
 
-            IconButton(
-                onClick = onToggleSpeak,
-                modifier = Modifier.size(40.dp)
-            ) {
-                Icon(
-                    imageVector = if (isSpeaking) Icons.Outlined.StopCircle else Icons.AutoMirrored.Outlined.VolumeUp,
-                    contentDescription = stringResource(R.string.cd_speak_message),
-                    tint = if (isSpeaking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
+            if (!hasAttachedImage) {
+                IconButton(
+                    onClick = onToggleSpeak,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isSpeaking) Icons.Outlined.StopCircle else Icons.AutoMirrored.Outlined.VolumeUp,
+                        contentDescription = stringResource(R.string.cd_speak_message),
+                        tint = if (isSpeaking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
 
             if (showRegenerate) {
@@ -770,7 +952,8 @@ private fun AssistantMessageItem(
 }
 
 @Composable
-private fun StreamingAssistantItem(streamingText: String) {
+private fun StreamingAssistantItem(streamingTextFlow: StateFlow<String>) {
+    val streamingText by streamingTextFlow.collectAsStateWithLifecycle()
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -791,7 +974,8 @@ private fun StreamingAssistantItem(streamingText: String) {
         } else {
             MarkdownRenderer(
                 markdown = streamingText,
-                modifier = Modifier.padding(start = 4.dp)
+                modifier = Modifier.padding(start = 4.dp),
+                isStreaming = true
             )
         }
     }

@@ -15,35 +15,44 @@ import com.example.data.model.Project
 import com.example.data.model.ScheduledTask
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
-import com.example.data.repository.VollerRepository
+import com.example.data.repository.VollerDataStore
 import com.example.media.AttachmentProcessor
 import com.example.security.EncryptedVault
+import com.example.supabase.SupabaseAuthManager
+import com.example.supabase.SupabaseDataRepository
 import com.example.voice.LiveVoicePhase
 import com.example.voice.VoiceEngine
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class VollerViewModel(
-    private val repository: VollerRepository,
+    private val repository: VollerDataStore,
     private val aiService: VollerAiService,
     private val attachmentProcessor: AttachmentProcessor,
     private val encryptedVault: EncryptedVault,
     private val voiceEngine: VoiceEngine,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val supabaseAuth: SupabaseAuthManager? = null,
+    private val initialDisplayName: String? = null,
+    private val initialEmail: String? = null,
+    private val initialPhotoUrl: String? = null
 ) : ViewModel() {
 
     private val _destination = MutableStateFlow(AppDestination.CHAT)
@@ -102,22 +111,38 @@ class VollerViewModel(
     private var lastFailedAttachments: List<PendingAttachment> = emptyList()
     private var isLiveVoiceActive = false
 
-    // Ephemeral local messages when user disables "Save History" in Privacy settings
+    // Optimistic / ephemeral messages per conversation so messages appear immediately
+    // with zero flicker and remain visible even if cloud persistence encounters a transient error.
     private val _ephemeralMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    private val _optimisticMessages = MutableStateFlow<Map<String, List<ChatMessage>>>(emptyMap())
 
-    // ==================== FIRESTORE STREAMS WITH TWO-TIER ERROR UNWRAPPING ====================
+    // ==================== DATA STREAMS ====================
 
     val userProfile: StateFlow<UserProfile> = repository.observeUserProfile(currentUserId)
         .catch { error ->
             val fsError = unwrapFirestoreError(error)
             if (fsError == null && error is CancellationException) throw error
             Log.w(TAG, "Error observing profile", fsError ?: error)
-            emit(UserProfile(id = currentUserId, userId = currentUserId))
+            emit(
+                UserProfile(
+                    id = currentUserId,
+                    userId = currentUserId,
+                    displayName = initialDisplayName ?: "User",
+                    email = initialEmail,
+                    photoUrl = initialPhotoUrl
+                )
+            )
         }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000L),
-            initialValue = UserProfile(id = currentUserId, userId = currentUserId)
+            initialValue = UserProfile(
+                id = currentUserId,
+                userId = currentUserId,
+                displayName = initialDisplayName ?: "User",
+                email = initialEmail,
+                photoUrl = initialPhotoUrl
+            )
         )
 
     val conversationsState: StateFlow<UiState<List<Conversation>>> =
@@ -182,13 +207,19 @@ class VollerViewModel(
             if (convId == null) {
                 _ephemeralMessages.map { UiState.Success(it) }
             } else {
-                repository.observeMessages(currentUserId, convId)
-                    .map<List<ChatMessage>, UiState<List<ChatMessage>>> { UiState.Success(it) }
-                    .catch { error ->
-                        val fsError = unwrapFirestoreError(error)
-                        if (fsError == null && error is CancellationException) throw error
-                        emit(UiState.Error((fsError ?: error).message ?: "Failed to load messages"))
-                    }
+                combine(
+                    repository.observeMessages(currentUserId, convId)
+                        .catch { error ->
+                            val fsError = unwrapFirestoreError(error)
+                            if (fsError == null && error is CancellationException) throw error
+                            Log.w(TAG, "Message stream warning", fsError ?: error)
+                            emit(emptyList())
+                        },
+                    _optimisticMessages.map { it[convId].orEmpty() }
+                ) { persisted, optimistic ->
+                    val merged = mergeMessages(persisted, optimistic)
+                    UiState.Success(merged) as UiState<List<ChatMessage>>
+                }
             }
         }.stateIn(
             scope = viewModelScope,
@@ -198,13 +229,14 @@ class VollerViewModel(
 
     init {
         viewModelScope.launch {
-            val authUser = Firebase.auth.currentUser
             repository.ensureUserProfile(
                 userId = currentUserId,
-                displayName = authUser?.displayName,
-                email = authUser?.email,
-                photoUrl = authUser?.photoUrl?.toString()
-            )
+                displayName = initialDisplayName,
+                email = initialEmail,
+                photoUrl = initialPhotoUrl
+            ).onFailure { err ->
+                Log.w(TAG, "Profile sync note: ${err.message}")
+            }
             refreshVaultSize()
         }
         viewModelScope.launch {
@@ -216,6 +248,27 @@ class VollerViewModel(
                 )
             }
         }
+    }
+
+    private fun mergeMessages(
+        persisted: List<ChatMessage>,
+        optimistic: List<ChatMessage>
+    ): List<ChatMessage> {
+        if (optimistic.isEmpty()) return persisted
+        val existingKeys = persisted.map { it.sequence to it.role }.toSet()
+        val pendingOnly = optimistic.filterNot { (it.sequence to it.role) in existingKeys }
+        if (pendingOnly.isEmpty()) return persisted
+        return (persisted + pendingOnly).sortedBy { it.sequence }
+    }
+
+    private fun appendOptimisticMessage(convId: String, msg: ChatMessage) {
+        val currentMap = _optimisticMessages.value
+        val existing = currentMap[convId].orEmpty().filterNot { it.sequence == msg.sequence && it.role == msg.role }
+        _optimisticMessages.value = currentMap + (convId to (existing + msg).sortedBy { it.sequence })
+    }
+
+    private fun clearOptimisticForConversation(convId: String) {
+        _optimisticMessages.value = _optimisticMessages.value - convId
     }
 
     private fun unwrapFirestoreError(error: Throwable): FirebaseFirestoreException? =
@@ -274,6 +327,78 @@ class VollerViewModel(
         _statusToast.value = null
     }
 
+    // ==================== IMAGE LOADING & SAVING ====================
+
+    suspend fun loadMessageImageBitmap(message: ChatMessage): Bitmap? {
+        val attId = message.attachmentId ?: return null
+        attachmentProcessor.getCachedBitmap(attId)?.let { return it }
+
+        // Look up matching library item for localVaultKey or Supabase storagePath
+        val libraryItems = (libraryState.value as? UiState.Success)?.data.orEmpty()
+        val item = libraryItems.firstOrNull { it.id == attId || it.localVaultKey == attId }
+        if (item != null) {
+            return loadLibraryItemBitmap(item)?.also { bmp ->
+                attachmentProcessor.putCachedBitmap(attId, bmp)
+            }
+        }
+        // Fallback: attId might itself be a vaultKey (e.g. ephemeral mode)
+        return attachmentProcessor.loadEncryptedBitmap(attId)?.also { bmp ->
+            attachmentProcessor.putCachedBitmap(attId, bmp)
+        }
+    }
+
+    suspend fun loadLibraryItemBitmap(item: LibraryItem): Bitmap? {
+        val vaultKey = item.localVaultKey
+        if (!vaultKey.isNullOrBlank()) {
+            attachmentProcessor.loadEncryptedBitmap(vaultKey)?.let { return it }
+        }
+        val storagePath = item.storagePath
+        if (!storagePath.isNullOrBlank() && repository is SupabaseDataRepository) {
+            attachmentProcessor.getCachedBitmap(storagePath)?.let { return it }
+            val bytes = repository.downloadFromPrivateStorage(storagePath)
+            if (bytes != null) {
+                return attachmentProcessor.decodeBytesAndCache(storagePath, bytes)
+            }
+        }
+        return null
+    }
+
+    fun saveMessageImageToDevice(message: ChatMessage) {
+        viewModelScope.launch {
+            val bmp = loadMessageImageBitmap(message)
+            if (bmp == null) {
+                _errorBanner.value = "Unable to load image for saving."
+                return@launch
+            }
+            attachmentProcessor.saveImageToDeviceGallery(
+                bitmap = bmp,
+                titleHint = message.attachmentName?.substringBeforeLast('.') ?: "voller_ai"
+            ).onSuccess { msg ->
+                _statusToast.value = msg
+            }.onFailure { err ->
+                _errorBanner.value = err.message ?: "Failed to save image to gallery."
+            }
+        }
+    }
+
+    fun saveLibraryImageToDevice(item: LibraryItem) {
+        viewModelScope.launch {
+            val bmp = loadLibraryItemBitmap(item)
+            if (bmp == null) {
+                _errorBanner.value = "Unable to load image for saving."
+                return@launch
+            }
+            attachmentProcessor.saveImageToDeviceGallery(
+                bitmap = bmp,
+                titleHint = item.fileName.substringBeforeLast('.')
+            ).onSuccess { msg ->
+                _statusToast.value = msg
+            }.onFailure { err ->
+                _errorBanner.value = err.message ?: "Failed to save image to gallery."
+            }
+        }
+    }
+
     // ==================== ATTACHMENTS (+ MENU) ====================
 
     fun attachDocuments(uris: List<Uri>) {
@@ -324,7 +449,7 @@ class VollerViewModel(
                 _pendingAttachments.value = _pendingAttachments.value + att
                 refreshVaultSize()
             }.onFailure { err ->
-                _errorBanner.value = err.message ?: "Failed to process reel."
+                _errorBanner.value = err.message ?: "Failed to process video."
             }
             _uploadProgress.value = null
         }
@@ -339,9 +464,7 @@ class VollerViewModel(
             startNewChat()
             val vaultKey = item.localVaultKey
             val decryptedBytes = if (!vaultKey.isNullOrBlank()) encryptedVault.readDecrypted(vaultKey) else null
-            val bitmap = if (item.category == "image" && !vaultKey.isNullOrBlank()) {
-                attachmentProcessor.loadEncryptedBitmap(vaultKey)
-            } else null
+            val bitmap = if (item.category == "image") loadLibraryItemBitmap(item) else null
 
             val att = PendingAttachment(
                 localId = item.id.ifBlank { System.currentTimeMillis().toString() },
@@ -359,7 +482,7 @@ class VollerViewModel(
             _pendingAttachments.value = listOf(att)
             _inputText.value = when (item.category) {
                 "image" -> "Analyze this image in detail."
-                "video" -> "Summarize this reel and explain its scenes."
+                "video" -> "Summarize this video and explain its scenes."
                 else -> "Explain and summarize ${item.fileName}."
             }
         }
@@ -375,7 +498,7 @@ class VollerViewModel(
     fun sendCurrentMessage() {
         val text = _inputText.value.trim()
         val attachments = _pendingAttachments.value
-        if (_isGenerating.value) return // Prevent duplicate submissions
+        if (_isGenerating.value) return
         if (text.isEmpty() && attachments.isEmpty()) return
 
         _inputText.value = ""
@@ -389,7 +512,17 @@ class VollerViewModel(
         val atts = lastFailedAttachments
         if (_isGenerating.value) return
         _errorBanner.value = null
-        executeChatTurn(prompt = prompt, attachments = atts, voiceMode = false)
+        val currentMessages = (messagesState.value as? UiState.Success)?.data.orEmpty()
+        val lastMsg = currentMessages.lastOrNull()
+        val alreadyPersisted = lastMsg != null && lastMsg.role == "user" &&
+            (lastMsg.content == prompt || (prompt.isBlank() && !lastMsg.attachmentName.isNullOrBlank()))
+        executeChatTurn(
+            prompt = prompt,
+            attachments = atts,
+            voiceMode = false,
+            skipUserMessageWrite = alreadyPersisted,
+            overrideHistory = if (alreadyPersisted) currentMessages.dropLast(1) else null
+        )
     }
 
     fun stopGenerating() {
@@ -401,16 +534,18 @@ class VollerViewModel(
             val currentMessages = (messagesState.value as? UiState.Success)?.data.orEmpty()
             val nextSeq = (currentMessages.maxOfOrNull { it.sequence } ?: 0L) + 1L
             viewModelScope.launch {
+                val partialMsg = ChatMessage(
+                    id = "opt_m_$nextSeq",
+                    role = "model",
+                    content = partial,
+                    sequence = nextSeq
+                )
                 if (convId != null && userProfile.value.saveHistory) {
+                    appendOptimisticMessage(convId, partialMsg)
                     repository.addMessage(currentUserId, convId, "model", partial, nextSeq)
                     repository.updateConversationMeta(currentUserId, convId, partial.take(120), nextSeq)
                 } else {
-                    _ephemeralMessages.value = _ephemeralMessages.value + ChatMessage(
-                        id = "ep_${System.currentTimeMillis()}",
-                        role = "model",
-                        content = partial,
-                        sequence = nextSeq
-                    )
+                    _ephemeralMessages.value = _ephemeralMessages.value + partialMsg
                 }
             }
         }
@@ -443,81 +578,101 @@ class VollerViewModel(
             val existingMessages = overrideHistory
                 ?: (messagesState.value as? UiState.Success)?.data.orEmpty()
 
-            var convId = _activeConversationId.value
+            val existingConvId = _activeConversationId.value
+            val convId = existingConvId ?: if (saveHistory) repository.allocateConversationId(currentUserId) else null
             val effectiveUserDisplayText = prompt.ifBlank {
                 attachments.joinToString(", ") { "Shared ${it.fileName}" }
             }
+            val baseSequence = (existingMessages.maxOfOrNull { it.sequence } ?: 0L) + 1L
+            val userSequence = baseSequence
+            val modelSequence = if (skipUserMessageWrite) baseSequence else baseSequence + 1L
+            val firstAtt = attachments.firstOrNull()
 
             try {
-                // 1. Create conversation in Firestore if needed
-                if (saveHistory && convId == null) {
-                    val created = repository.createConversation(
-                        userId = currentUserId,
-                        title = effectiveUserDisplayText.take(48).ifBlank { "New Chat" },
-                        projectId = _activeProjectId.value,
-                        preview = effectiveUserDisplayText.take(140)
-                    )
-                    convId = created.getOrThrow()
+                if (saveHistory && convId != null && existingConvId == null) {
                     _activeConversationId.value = convId
+                }
 
-                    // Generate clean smart title asynchronously
-                    val createdConvId = convId
-                    launch {
-                        val smartTitle = aiService.generateConversationTitle(effectiveUserDisplayText)
-                        repository.renameConversation(currentUserId, createdConvId, smartTitle)
+                // Immediately surface user message optimistically for instant, glitch-free UX
+                if (!skipUserMessageWrite) {
+                    val userMsg = ChatMessage(
+                        id = "opt_u_$userSequence",
+                        role = "user",
+                        content = effectiveUserDisplayText,
+                        sequence = userSequence,
+                        attachmentName = firstAtt?.fileName,
+                        attachmentType = firstAtt?.category,
+                        attachmentId = firstAtt?.libraryItemId ?: firstAtt?.localVaultKey
+                    )
+                    if (saveHistory && convId != null) {
+                        appendOptimisticMessage(convId, userMsg)
+                    } else {
+                        _ephemeralMessages.value = _ephemeralMessages.value + userMsg
                     }
                 }
 
-                // 2. Log uploaded attachments into Firestore Library (if not already stored)
-                var firstLibraryId: String? = attachments.firstOrNull()?.libraryItemId
-                for (att in attachments) {
-                    if (att.libraryItemId == null) {
-                        val libRes = repository.addLibraryItem(
-                            userId = currentUserId,
-                            fileName = att.fileName,
-                            mimeType = att.mimeType,
-                            category = att.category,
-                            sizeBytes = att.sizeBytes,
-                            extractedSummary = att.summary.ifBlank { att.fileName },
-                            localVaultKey = att.localVaultKey,
-                            conversationId = convId
-                        )
-                        if (firstLibraryId == null) {
-                            firstLibraryId = libRes.getOrNull()
+                // Persist conversation/attachments/user message in parallel with live AI streaming.
+                // Any cloud persistence error is captured cleanly without discarding the AI reply.
+                val persistenceDeferred = if (saveHistory && convId != null) {
+                    async {
+                        withContext(NonCancellable) {
+                            runCatching {
+                                if (existingConvId == null) {
+                                    repository.createConversation(
+                                        userId = currentUserId,
+                                        title = effectiveUserDisplayText.take(48).ifBlank { "New Chat" },
+                                        projectId = _activeProjectId.value,
+                                        preview = effectiveUserDisplayText.take(140),
+                                        conversationId = convId
+                                    ).getOrThrow()
+                                }
+
+                                var firstLibraryId: String? = firstAtt?.libraryItemId
+                                val unsavedAttachments = attachments.filter { it.libraryItemId == null }
+                                if (unsavedAttachments.isNotEmpty()) {
+                                    val savedIds = coroutineScope {
+                                        unsavedAttachments.map { att ->
+                                            async {
+                                                val rawBytes = att.inlineBytes
+                                                    ?: att.localVaultKey?.let { encryptedVault.readDecrypted(it) }
+                                                repository.addLibraryItem(
+                                                    userId = currentUserId,
+                                                    fileName = att.fileName,
+                                                    mimeType = att.mimeType,
+                                                    category = att.category,
+                                                    sizeBytes = att.sizeBytes,
+                                                    extractedSummary = att.summary.ifBlank { att.fileName },
+                                                    localVaultKey = att.localVaultKey,
+                                                    conversationId = convId,
+                                                    rawBytesForCloudStorage = rawBytes
+                                                ).getOrNull()
+                                            }
+                                        }.awaitAll()
+                                    }
+                                    if (firstLibraryId == null) {
+                                        firstLibraryId = savedIds.firstOrNull { it != null }
+                                    }
+                                }
+
+                                if (!skipUserMessageWrite) {
+                                    repository.addMessage(
+                                        userId = currentUserId,
+                                        conversationId = convId,
+                                        role = "user",
+                                        content = effectiveUserDisplayText,
+                                        sequence = userSequence,
+                                        attachmentName = firstAtt?.fileName,
+                                        attachmentType = firstAtt?.category,
+                                        attachmentId = firstLibraryId
+                                    ).getOrThrow()
+                                }
+                            }
                         }
                     }
-                }
+                } else null
 
-                // 3. Persist User message
-                var nextSequence = (existingMessages.maxOfOrNull { it.sequence } ?: 0L) + 1L
-                val firstAtt = attachments.firstOrNull()
-                if (!skipUserMessageWrite) {
-                    if (saveHistory && convId != null) {
-                        repository.addMessage(
-                            userId = currentUserId,
-                            conversationId = convId,
-                            role = "user",
-                            content = effectiveUserDisplayText,
-                            sequence = nextSequence,
-                            attachmentName = firstAtt?.fileName,
-                            attachmentType = firstAtt?.category,
-                            attachmentId = firstLibraryId
-                        )
-                    } else {
-                        _ephemeralMessages.value = _ephemeralMessages.value + ChatMessage(
-                            id = "ep_u_$nextSequence",
-                            role = "user",
-                            content = effectiveUserDisplayText,
-                            sequence = nextSequence,
-                            attachmentName = firstAtt?.fileName,
-                            attachmentType = firstAtt?.category,
-                            attachmentId = firstLibraryId
-                        )
-                    }
-                    nextSequence += 1L
-                }
-
-                // 4. Stream AI response live via Firebase AI Logic
+                // Throttle streaming state emissions to ~65ms intervals so Compose layout stays 60fps smooth
+                var lastEmitTimeMs = 0L
                 val fullReply = aiService.streamReply(
                     historyMessages = existingMessages,
                     userPrompt = prompt,
@@ -527,48 +682,85 @@ class VollerViewModel(
                     projectInstructions = activeProject?.instructions,
                     voiceMode = voiceMode,
                     onChunk = { accumulated ->
-                        _streamingText.value = accumulated
+                        val now = System.currentTimeMillis()
+                        if (accumulated.isEmpty() || now - lastEmitTimeMs >= 65L) {
+                            lastEmitTimeMs = now
+                            _streamingText.value = accumulated
+                        }
                     }
                 )
 
                 if (fullReply.isBlank()) {
-                    _errorBanner.value = "Voller+ AI returned an empty response. Please try again."
+                    _isGenerating.value = false
+                    _streamingText.value = ""
+                    _errorBanner.value = "Voller+ AI returned an empty response. Please tap Retry."
                 } else {
                     lastFailedPrompt = null
                     lastFailedAttachments = emptyList()
+                    val modelMsg = ChatMessage(
+                        id = "opt_m_$modelSequence",
+                        role = "model",
+                        content = fullReply,
+                        sequence = modelSequence
+                    )
+
+                    // Atomically swap streaming item -> final message with ZERO duplicate flash or DB wait
                     if (saveHistory && convId != null) {
-                        repository.addMessage(
-                            userId = currentUserId,
-                            conversationId = convId,
-                            role = "model",
-                            content = fullReply,
-                            sequence = nextSequence
-                        )
-                        repository.updateConversationMeta(
-                            userId = currentUserId,
-                            conversationId = convId,
-                            preview = fullReply.replace(Regex("[#*`]+"), "").take(140),
-                            messageCount = nextSequence
-                        )
+                        appendOptimisticMessage(convId, modelMsg)
                     } else {
-                        _ephemeralMessages.value = _ephemeralMessages.value + ChatMessage(
-                            id = "ep_m_$nextSequence",
-                            role = "model",
-                            content = fullReply,
-                            sequence = nextSequence
-                        )
+                        _ephemeralMessages.value = _ephemeralMessages.value + modelMsg
                     }
+                    _isGenerating.value = false
+                    _streamingText.value = ""
+
+                    // Fire voice playback IMMEDIATELY without waiting on cloud history writes
                     onVoiceReplyReady?.invoke(fullReply)
+
+                    // Persist assistant reply, metadata, and smart title asynchronously in the background
+                    if (saveHistory && convId != null) {
+                        viewModelScope.launch {
+                            withContext(NonCancellable) {
+                                val persistOutcome = persistenceDeferred?.await()
+                                if (persistOutcome?.isFailure == true) {
+                                    Log.w(TAG, "Cloud history persistence warning: ${persistOutcome.exceptionOrNull()?.message}")
+                                }
+                                if (existingConvId == null && persistOutcome?.isSuccess == true) {
+                                    launch {
+                                        val smartTitle = aiService.generateConversationTitle(effectiveUserDisplayText)
+                                        repository.renameConversation(currentUserId, convId, smartTitle)
+                                    }
+                                }
+                                val saveRes = repository.addMessage(
+                                    userId = currentUserId,
+                                    conversationId = convId,
+                                    role = "model",
+                                    content = fullReply,
+                                    sequence = modelSequence
+                                )
+                                if (saveRes.isSuccess) {
+                                    repository.updateConversationMeta(
+                                        userId = currentUserId,
+                                        conversationId = convId,
+                                        preview = fullReply.replace(MARKDOWN_STRIP_REGEX, "").take(140),
+                                        messageCount = modelSequence
+                                    )
+                                } else {
+                                    Log.w(TAG, "Background reply sync warning: ${saveRes.exceptionOrNull()?.message}")
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI generation timed out", e)
-                _errorBanner.value = "Response timed out. Check your connection and tap Retry."
-                if (voiceMode) _liveVoiceError.value = "Connection timed out. Tap mic to try again."
+                val friendly = VollerAiService.mapFriendlyAiError(e)
+                _errorBanner.value = friendly
+                if (voiceMode) _liveVoiceError.value = friendly
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Chat turn failed", e)
-                val friendly = e.localizedMessage ?: "Unable to reach Voller+ AI. Please check your internet connection."
+                val friendly = VollerAiService.mapFriendlyAiError(e)
                 _errorBanner.value = friendly
                 if (voiceMode) _liveVoiceError.value = friendly
             } finally {
@@ -592,6 +784,7 @@ class VollerViewModel(
 
         viewModelScope.launch {
             if (convId != null && userProfile.value.saveHistory) {
+                clearOptimisticForConversation(convId)
                 repository.deleteMessagesFromSequence(currentUserId, convId, lastUserMsg.sequence)
             } else {
                 _ephemeralMessages.value = messages.take(lastUserIndex + 1)
@@ -618,6 +811,7 @@ class VollerViewModel(
 
         viewModelScope.launch {
             if (convId != null && userProfile.value.saveHistory) {
+                clearOptimisticForConversation(convId)
                 repository.updateMessageContent(currentUserId, convId, message.id, cleaned)
                 repository.deleteMessagesFromSequence(currentUserId, convId, message.sequence)
             } else {
@@ -657,6 +851,7 @@ class VollerViewModel(
             if (_activeConversationId.value == conversationId) {
                 startNewChat()
             }
+            clearOptimisticForConversation(conversationId)
             repository.deleteConversation(currentUserId, conversationId)
                 .onSuccess { _statusToast.value = "Conversation deleted" }
                 .onFailure { _errorBanner.value = it.localizedMessage ?: "Delete failed" }
@@ -769,7 +964,7 @@ class VollerViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _errorBanner.value = e.localizedMessage ?: "Failed to run scheduled task"
+                _errorBanner.value = VollerAiService.mapFriendlyAiError(e)
             } finally {
                 _runningTaskId.value = null
             }
@@ -813,7 +1008,6 @@ class VollerViewModel(
                         _liveVoiceLastReply.value = reply
                         if (isLiveVoiceActive) {
                             voiceEngine.speak(reply) {
-                                // Natural continuous conversational turn-taking
                                 if (isLiveVoiceActive && _destination.value == AppDestination.LIVE_VOICE) {
                                     startLiveVoiceListening()
                                 }
@@ -855,7 +1049,7 @@ class VollerViewModel(
         _destination.value = AppDestination.CHAT
     }
 
-    // ==================== SETTINGS & PRIVACY ====================
+    // ==================== SETTINGS & ACCOUNT MANAGEMENT ====================
 
     fun updateSettings(
         voiceId: String? = null,
@@ -884,6 +1078,71 @@ class VollerViewModel(
         }
     }
 
+    fun updateAccountEmail(newEmail: String, onResult: (Result<String>) -> Unit) {
+        val sb = supabaseAuth
+        if (sb == null || sb.session.value == null) {
+            onResult(Result.failure(IllegalStateException("Email updates are managed through your Supabase Email account.")))
+            return
+        }
+        viewModelScope.launch {
+            val res = sb.updateEmail(newEmail)
+            res.onSuccess { msg -> _statusToast.value = msg }
+            onResult(res)
+        }
+    }
+
+    fun updateAccountPassword(newPassword: String, onResult: (Result<Unit>) -> Unit) {
+        val sb = supabaseAuth
+        if (sb == null || sb.session.value == null) {
+            onResult(Result.failure(IllegalStateException("Password updates are available for Supabase Email accounts.")))
+            return
+        }
+        viewModelScope.launch {
+            val res = sb.updatePassword(newPassword)
+            res.onSuccess { _statusToast.value = "Password updated successfully" }
+            onResult(res)
+        }
+    }
+
+    fun resendAccountVerificationEmail() {
+        val sb = supabaseAuth ?: return
+        val email = sb.session.value?.email ?: userProfile.value.email ?: return
+        viewModelScope.launch {
+            sb.resendVerificationEmail(email)
+                .onSuccess { _statusToast.value = "Verification email sent to $email" }
+                .onFailure { _errorBanner.value = it.message ?: "Failed to resend verification email" }
+        }
+    }
+
+    fun refreshAccountStatus() {
+        val sb = supabaseAuth ?: return
+        viewModelScope.launch {
+            sb.refreshCurrentUser()
+                .onSuccess { _statusToast.value = "Account status refreshed" }
+                .onFailure { _errorBanner.value = it.message ?: "Unable to refresh account" }
+        }
+    }
+
+    fun deleteUserAccount(onDeleted: () -> Unit, onError: (String) -> Unit) {
+        val sb = supabaseAuth
+        viewModelScope.launch {
+            if (sb != null && sb.session.value != null) {
+                val res = sb.deleteAccount()
+                res.onSuccess {
+                    encryptedVault.clearAll()
+                    onDeleted()
+                }.onFailure { err ->
+                    onError(err.message ?: "Account deletion failed.")
+                }
+            } else {
+                // Google/Firebase-only session: clear user conversations & vault, then sign out
+                repository.deleteAllConversations(currentUserId)
+                encryptedVault.clearAll()
+                onDeleted()
+            }
+        }
+    }
+
     fun clearLocalEncryptedCache() {
         viewModelScope.launch {
             val count = encryptedVault.clearAll()
@@ -895,6 +1154,7 @@ class VollerViewModel(
     fun deleteAllChats() {
         viewModelScope.launch {
             startNewChat()
+            _optimisticMessages.value = emptyMap()
             repository.deleteAllConversations(currentUserId)
                 .onSuccess { _statusToast.value = "All conversations cleared" }
                 .onFailure { _errorBanner.value = it.localizedMessage ?: "Failed to clear history" }
@@ -915,5 +1175,6 @@ class VollerViewModel(
 
     private companion object {
         const val TAG = "VollerViewModel"
+        val MARKDOWN_STRIP_REGEX = Regex("[#*`]+")
     }
 }

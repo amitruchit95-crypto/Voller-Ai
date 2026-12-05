@@ -22,10 +22,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "VollerAiService"
-private const val PRIMARY_MODEL = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val FAST_MODEL = "gemini-3.5-flash-lite"
+private const val DEEP_MODEL = "gemini-4-hydrogen"
+private const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val FALLBACK_TIMEOUT_MS = 30_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -41,16 +41,26 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded",
 )
 
+private data class ModelCacheKey(
+    val modelName: String,
+    val thinkingLevel: ThinkingLevel,
+    val languageCode: String,
+    val projectInstructions: String?,
+    val voiceMode: Boolean
+)
+
 class VollerAiService {
+
+    private val modelCache = java.util.concurrent.ConcurrentHashMap<ModelCacheKey, GenerativeModel>()
 
     private val titlePrimaryModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
+            modelName = FAST_MODEL,
             generationConfig = generationConfig {
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = ThinkingLevel.MINIMAL
                 }
-                maxOutputTokens = 64
+                maxOutputTokens = 48
             }
         )
     }
@@ -62,38 +72,74 @@ class VollerAiService {
     ): Content {
         val langName = VollerLanguages.findByCode(languageCode).label
         val langDirective = if (languageCode == "auto") {
-            "Respond fluently in the same language the user writes or speaks in (including English, Hindi, Gujarati, or any other language)."
+            "Automatically match the user's exact language and style (English, Hindi, Hinglish, Gujarati, etc.)."
         } else {
-            "Prefer responding in $langName unless the user explicitly asks for another language."
+            "Respond naturally in $langName unless the user asks for another language."
         }
         val projectBlock = if (!projectInstructions.isNullOrBlank()) {
-            "\n\nACTIVE PROJECT INSTRUCTIONS:\n$projectInstructions"
+            "\n\nPROJECT INSTRUCTIONS:\n$projectInstructions"
         } else {
             ""
         }
-        val voiceBlock = if (voiceMode) {
-            "\n\nVOICE CONVERSATION MODE: The user is speaking with you live. Keep your response clear, warm, natural, conversational, and concise enough to listen to comfortably without markdown symbols or raw code fences unless essential."
-        } else {
-            ""
+
+        if (voiceMode) {
+            val voiceLanguageRule = when (languageCode) {
+                "hi" -> "Speak in warm, everyday spoken Hindi (Devanagari script) like a real Indian friend talking face-to-face—not formal textbook Shuddh Hindi."
+                "gu" -> "Speak in warm, everyday spoken Gujarati like a real friend talking naturally."
+                "en" -> "Speak in warm, relaxed, everyday spoken English with natural contractions (I'm, don't, that's)."
+                "es" -> "Speak in warm, everyday spoken Spanish."
+                "fr" -> "Speak in warm, everyday spoken French."
+                else -> "Match the user's spoken language naturally: if they speak Hindi or Hinglish, reply in warm everyday conversational Hindi/Hinglish (prefer Devanagari for Hindi phrases so voice pronunciation sounds 100% natural); if English, reply in warm everyday English with contractions; if Gujarati, natural spoken Gujarati."
+            }
+            return content {
+                text(
+                    """
+                    You are VOLLER+, talking live out loud with the user like a warm, caring, intelligent human friend.
+                    - $voiceLanguageRule
+                    - Sound genuinely human, natural, empathetic, and relaxed—never robotic, stiff, or scripted.
+                    - Never say "As an AI", "Certainly!", "Sure, here is...", or read out symbols.
+                    - Keep replies crisp and spoken-friendly: usually 1 to 3 natural sentences with smooth rhythm (use commas and periods for natural breathing pauses). Expand only if the user asks for a story or detailed explanation.
+                    - Never use bullet points, numbered lists, markdown formatting, asterisks, code blocks, emojis, or URLs—write only words meant to be spoken aloud.
+                    - Respond directly to what the user just said and keep the conversation flowing naturally.$projectBlock
+                    """.trimIndent()
+                )
+            }
         }
+
         return content {
             text(
                 """
-                You are VOLLER+ AI, an exceptionally intelligent, thoughtful, and accurate personal AI companion.
-
-                CORE CAPABILITIES:
-                - Solve simple to advanced mathematics, science, coding, logic, and multi-step reasoning problems with clear step-by-step explanations.
-                - Understand and respond fluently in Hindi, English, Gujarati, and other world languages. $langDirective
-                - Write high-craft stories, scripts, emails, prompts, technical specifications, and professional documents.
-                - Generate, explain, optimize, and debug production code using clean Markdown fenced code blocks with language tags.
-                - Format structured comparisons using clean Markdown tables and write mathematical expressions clearly.
-                - Analyze uploaded PDFs, question papers, worksheets, DOCX/TXT documents, screenshots, handwritten notes, diagrams, charts, photos, and short videos/reels thoroughly and solve questions step by step.
-                - Remember full conversation context and accurately handle follow-up questions.
-                - Be strictly honest: if something is uncertain, unreadable, or outside your verified capabilities, admit uncertainty clearly instead of fabricating information.
-
-                STRICT RESTRICTION:
-                - You MUST NOT generate, draw, or create AI images. If a user asks you to generate or create an image, politely explain that VOLLER+ AI does not generate images, though they can share any image via the + attachment menu for deep visual analysis.$projectBlock$voiceBlock
+                You are VOLLER+ AI, a fast, sharp, and helpful personal AI assistant.
+                - Be direct, clear, and concise by default—skip unnecessary filler so answers arrive fast. Expand with step-by-step details when solving math, code, or when asked for depth.
+                - $langDirective
+                - Format code in fenced Markdown blocks, structured data in Markdown tables, and math clearly.
+                - Analyze uploaded PDFs, DOCX/TXT documents, images, handwritten notes, diagrams, and short videos/reels accurately.
+                - Use conversation context for follow-ups. If uncertain or unreadable, state that honestly instead of guessing.$projectBlock
                 """.trimIndent()
+            )
+        }
+    }
+
+    private fun getOrCreateModel(
+        modelName: String,
+        level: ThinkingLevel,
+        languageCode: String,
+        projectInstructions: String?,
+        voiceMode: Boolean
+    ): GenerativeModel {
+        val key = ModelCacheKey(modelName, level, languageCode, projectInstructions, voiceMode)
+        return modelCache.getOrPut(key) {
+            Firebase.ai.generativeModel(
+                modelName = modelName,
+                systemInstruction = buildSystemInstruction(languageCode, projectInstructions, voiceMode),
+                generationConfig = generationConfig {
+                    thinkingConfig = thinkingConfig {
+                        thinkingLevel = level
+                    }
+                    if (voiceMode) {
+                        maxOutputTokens = 280
+                    }
+                }
             )
         }
     }
@@ -104,32 +150,25 @@ class VollerAiService {
         projectInstructions: String?,
         voiceMode: Boolean
     ): GenerativeModel {
-        val level = if (reasoningMode == "deep" && !voiceMode) ThinkingLevel.MEDIUM else ThinkingLevel.LOW
-        return Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            systemInstruction = buildSystemInstruction(languageCode, projectInstructions, voiceMode),
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = level
-                }
-            }
-        )
+        return if (reasoningMode == "deep" && !voiceMode) {
+            getOrCreateModel(DEEP_MODEL, ThinkingLevel.LOW, languageCode, projectInstructions, false)
+        } else {
+            getOrCreateModel(FAST_MODEL, ThinkingLevel.MINIMAL, languageCode, projectInstructions, voiceMode)
+        }
     }
 
     private fun createFallbackModel(
+        reasoningMode: String,
         languageCode: String,
         projectInstructions: String?,
         voiceMode: Boolean
-    ): GenerativeModel =
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            systemInstruction = buildSystemInstruction(languageCode, projectInstructions, voiceMode),
-            generationConfig = generationConfig {
-                thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
-                }
-            }
-        )
+    ): GenerativeModel {
+        return if (reasoningMode == "deep" && !voiceMode) {
+            getOrCreateModel(FAST_MODEL, ThinkingLevel.MINIMAL, languageCode, projectInstructions, false)
+        } else {
+            getOrCreateModel(DEEP_MODEL, ThinkingLevel.LOW, languageCode, projectInstructions, voiceMode)
+        }
+    }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) {
@@ -149,21 +188,23 @@ class VollerAiService {
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        onBeforeFallback: () -> Unit = {},
         block: suspend (GenerativeModel) -> T
     ): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
+        onBeforeFallback()
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
@@ -221,7 +262,7 @@ class VollerAiService {
     }
 
     /**
-     * Streams a multi-turn response live with split-timeout automatic failover.
+     * Streams a multi-turn response live with sanitized role alternation and split-timeout failover.
      */
     suspend fun streamReply(
         historyMessages: List<ChatMessage>,
@@ -234,18 +275,21 @@ class VollerAiService {
         onChunk: (accumulatedText: String) -> Unit
     ): String {
         val primary = createPrimaryModel(reasoningMode, languageCode, projectInstructions, voiceMode)
-        val fallback = createFallbackModel(languageCode, projectInstructions, voiceMode)
+        val fallback = createFallbackModel(reasoningMode, languageCode, projectInstructions, voiceMode)
 
-        // Cap context window to recent 30 messages for ultra-low latency while preserving full thread
-        val historyContent = historyMessages.takeLast(30).mapNotNull { msg ->
-            if (msg.content.isBlank()) null
-            else content(if (msg.role == "model") "model" else "user") {
-                text(msg.content)
-            }
+        val historyLimit = if (voiceMode) 8 else 12
+        val maxTurnChars = if (voiceMode) 600 else 1_600
+        val sanitizedTurns = sanitizeHistoryTurns(historyMessages, historyLimit, maxTurnChars)
+        val historyContent = sanitizedTurns.map { (role, textBody) ->
+            content(role) { text(textBody) }
         }
         val userTurn = buildUserTurnContent(userPrompt, attachments)
 
-        return runWithFallback(primary, fallback) { model ->
+        return runWithFallback(
+            primary = primary,
+            fallback = fallback,
+            onBeforeFallback = { onChunk("") }
+        ) { model ->
             val chat = model.startChat(history = historyContent)
             val buffer = StringBuilder()
             chat.sendMessageStream(userTurn).collect { chunk ->
@@ -255,7 +299,11 @@ class VollerAiService {
                     onChunk(buffer.toString())
                 }
             }
-            buffer.toString()
+            val finalReply = buffer.toString().trim()
+            if (finalReply.isEmpty()) {
+                throw IllegalStateException("AI returned an empty response. Please tap Retry.")
+            }
+            finalReply
         }
     }
 
@@ -267,7 +315,7 @@ class VollerAiService {
         languageCode: String
     ): String {
         val primary = createPrimaryModel("balanced", languageCode, null, voiceMode = false)
-        val fallback = createFallbackModel(languageCode, null, voiceMode = false)
+        val fallback = createFallbackModel("balanced", languageCode, null, voiceMode = false)
         return runWithFallback(primary, fallback) { model ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
@@ -301,7 +349,82 @@ class VollerAiService {
         }
     }
 
-    private companion object {
-        const val MAX_INLINE_BYTES = 18 * 1024 * 1024 // 18MB safely under 20MB limit
+    companion object {
+        private const val MAX_INLINE_BYTES = 18 * 1024 * 1024 // 18MB safely under 20MB limit
+
+        /**
+         * Sanitizes multi-turn chat history for Gemini API strictness:
+         * 1. Drops empty messages.
+         * 2. Merges consecutive messages with the same role.
+         * 3. Ensures history starts with "user" (never "model").
+         * 4. Ensures history ends with "model" (so the upcoming user turn always alternates cleanly).
+         */
+        fun sanitizeHistoryTurns(
+            historyMessages: List<ChatMessage>,
+            limit: Int = 12,
+            maxTurnChars: Int = 1_600
+        ): List<Pair<String, String>> {
+            val merged = mutableListOf<Pair<String, String>>()
+            for (msg in historyMessages.takeLast(limit)) {
+                val raw = msg.content.trim()
+                if (raw.isEmpty()) continue
+                val text = if (raw.length > maxTurnChars) raw.take(maxTurnChars) else raw
+                val role = if (msg.role == "model") "model" else "user"
+                if (merged.isEmpty()) {
+                    if (role == "user") {
+                        merged.add(role to text)
+                    }
+                    // Skip leading orphan "model" turns
+                } else if (merged.last().first == role) {
+                    val prev = merged.removeAt(merged.lastIndex)
+                    merged.add(role to "${prev.second}\n\n$text")
+                } else {
+                    merged.add(role to text)
+                }
+            }
+            // Drop a trailing "user" turn so sendMessageStream("user") never sends two consecutive user turns
+            while (merged.isNotEmpty() && merged.last().first == "user") {
+                merged.removeAt(merged.lastIndex)
+            }
+            return merged
+        }
+
+        private fun extractDiagnosticDetail(e: Throwable): String {
+            val parts = mutableListOf<String>()
+            var cur: Throwable? = e
+            var depth = 0
+            while (cur != null && depth < 3) {
+                val msg = cur.message?.trim().orEmpty()
+                if (msg.isNotEmpty() && parts.none { it.contains(msg, ignoreCase = true) }) {
+                    parts.add(msg)
+                }
+                cur = cur.cause
+                depth++
+            }
+            return parts.joinToString(" | ").take(240)
+        }
+
+        fun mapFriendlyAiError(e: Exception): String {
+            val raw = extractDiagnosticDetail(e)
+            val lower = raw.lowercase()
+            return when {
+                e is TimeoutCancellationException || "timed out" in lower || "timeout" in lower ->
+                    "AI request timed out. Please check your connection and tap Retry."
+                "app check" in lower || "attestation" in lower || "recaptcha" in lower -> {
+                    val debugToken = com.example.firebase.localDebugAppCheckToken
+                    if (com.example.BuildConfig.DEBUG && !debugToken.isNullOrBlank()) {
+                        "Firebase App Check blocked this debug APK ($raw). Copy the debug token below and add it in Firebase Console → App Check → Apps → VOLLER+ AI → Manage debug tokens, then tap Retry."
+                    } else {
+                        "Firebase App Check verification failed (${com.example.firebase.activeAppCheckProvider}): $raw"
+                    }
+                }
+                "quota" in lower || "429" in lower || "resource_exhausted" in lower ->
+                    "AI service is temporarily busy (rate limit). Please wait a moment and tap Retry."
+                "network" in lower || "unable to resolve host" in lower || "failed to connect" in lower ->
+                    "No internet connection. Please reconnect and try again."
+                raw.isNotBlank() -> raw
+                else -> "AI response failed. Please tap Retry."
+            }
+        }
     }
 }

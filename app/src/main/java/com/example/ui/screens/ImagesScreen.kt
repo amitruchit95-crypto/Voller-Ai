@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -61,20 +62,21 @@ import com.example.data.model.UiState
 import com.example.media.AttachmentProcessor
 
 /**
- * Gallery of previously uploaded and shared images ONLY.
- * Strictly NO AI image generation.
+ * Private gallery of uploaded images and AI-generated images, backed by LRU cache,
+ * AES-256 local vault, and private Supabase Storage.
  */
 @Composable
 fun ImagesScreen(
     libraryState: UiState<List<LibraryItem>>,
-    loadDecryptedBitmap: suspend (String?) -> Bitmap?,
+    loadItemBitmap: suspend (LibraryItem) -> Bitmap?,
     onBack: () -> Unit,
     onUploadImage: () -> Unit,
     onAskAboutImage: (LibraryItem) -> Unit,
+    onSaveImageToDevice: (LibraryItem) -> Unit,
     onDeleteImage: (LibraryItem) -> Unit
 ) {
     val allItems = (libraryState as? UiState.Success)?.data.orEmpty()
-    val uploadedImages = remember(allItems) { allItems.filter { it.category == "image" } }
+    val galleryImages = remember(allItems) { allItems.filter { it.category == "image" } }
     var selectedImage by remember { mutableStateOf<LibraryItem?>(null) }
 
     Column(
@@ -110,7 +112,7 @@ fun ImagesScreen(
             ) {
                 Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Share Image")
+                Text("Upload Image")
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -121,7 +123,7 @@ fun ImagesScreen(
                 .fillMaxWidth(),
             contentAlignment = Alignment.TopCenter
         ) {
-            if (uploadedImages.isEmpty()) {
+            if (galleryImages.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -138,9 +140,9 @@ fun ImagesScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(36.dp)
                         )
-                        Text("No uploaded images yet", style = MaterialTheme.typography.titleSmall)
+                        Text("No images yet", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Photos, screenshots, handwritten notes, and charts you share with Voller+ AI are stored privately here.",
+                            text = "Photos you upload and AI images you generate via the Plus (+) menu appear privately here.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -163,10 +165,10 @@ fun ImagesScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(uploadedImages, key = { it.id }) { item ->
+                    items(galleryImages, key = { it.id }) { item ->
                         UploadedImageTile(
                             item = item,
-                            loadDecryptedBitmap = loadDecryptedBitmap,
+                            loadItemBitmap = loadItemBitmap,
                             onClick = { selectedImage = item }
                         )
                     }
@@ -177,8 +179,8 @@ fun ImagesScreen(
 
     selectedImage?.let { item ->
         var fullBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
-        LaunchedEffect(item.localVaultKey) {
-            fullBitmap = loadDecryptedBitmap(item.localVaultKey)
+        LaunchedEffect(item.id, item.localVaultKey, item.storagePath) {
+            fullBitmap = loadItemBitmap(item)
         }
         AlertDialog(
             onDismissRequest = { selectedImage = null },
@@ -206,10 +208,19 @@ fun ImagesScreen(
                         )
                     }
                     Text(
-                        text = "${item.extractedSummary.ifBlank { AttachmentProcessor.formatSize(item.sizeBytes) }} • AES-256 Encrypted",
+                        text = item.extractedSummary.ifBlank { AttachmentProcessor.formatSize(item.sizeBytes) },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    OutlinedButton(
+                        onClick = { onSaveImageToDevice(item) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Save to Device Gallery")
+                    }
                 }
             },
             confirmButton = {
@@ -248,12 +259,12 @@ fun ImagesScreen(
 @Composable
 private fun UploadedImageTile(
     item: LibraryItem,
-    loadDecryptedBitmap: suspend (String?) -> Bitmap?,
+    loadItemBitmap: suspend (LibraryItem) -> Bitmap?,
     onClick: () -> Unit
 ) {
     var bitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(item.localVaultKey) {
-        bitmap = loadDecryptedBitmap(item.localVaultKey)
+    LaunchedEffect(item.id, item.localVaultKey, item.storagePath) {
+        bitmap = loadItemBitmap(item)
     }
 
     Surface(

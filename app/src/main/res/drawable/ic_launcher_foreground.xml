@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/voller_launcher_fg_1796271336053"
+        android:drawable="@drawable/voller_app_logo"
         android:gravity="center" />
 </layer-list>

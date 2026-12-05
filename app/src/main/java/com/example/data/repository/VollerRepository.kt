@@ -30,7 +30,7 @@ import kotlinx.coroutines.tasks.await
 class VollerRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
-) {
+) : VollerDataStore {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -50,7 +50,7 @@ class VollerRepository(
 
     // ==================== USER PROFILE & SETTINGS ====================
 
-    suspend fun ensureUserProfile(
+    override suspend fun ensureUserProfile(
         userId: String,
         displayName: String?,
         email: String?,
@@ -91,7 +91,7 @@ class VollerRepository(
         }
     }
 
-    fun observeUserProfile(userId: String): Flow<UserProfile> = flow {
+    override fun observeUserProfile(userId: String): Flow<UserProfile> = flow {
         val uid = requireUserId(userId)
         val path = "users/$uid"
         emitAll(
@@ -116,16 +116,16 @@ class VollerRepository(
         )
     }
 
-    suspend fun updateUserSettings(
+    override suspend fun updateUserSettings(
         userId: String,
-        voiceId: String? = null,
-        speechRate: Double? = null,
-        language: String? = null,
-        themeMode: String? = null,
-        reasoningMode: String? = null,
-        autoScroll: Boolean? = null,
-        saveHistory: Boolean? = null,
-        displayName: String? = null
+        voiceId: String?,
+        speechRate: Double?,
+        language: String?,
+        themeMode: String?,
+        reasoningMode: String?,
+        autoScroll: Boolean?,
+        saveHistory: Boolean?,
+        displayName: String?
     ): Result<Unit> {
         val path = "users/$userId"
         return try {
@@ -152,7 +152,7 @@ class VollerRepository(
 
     // ==================== CONVERSATIONS ====================
 
-    fun observeConversations(userId: String): Flow<List<Conversation>> = flow {
+    override fun observeConversations(userId: String): Flow<List<Conversation>> = flow {
         val uid = requireUserId(userId)
         val path = "users/$uid/conversations"
         emitAll(
@@ -179,16 +179,26 @@ class VollerRepository(
         )
     }
 
-    suspend fun createConversation(
+    override fun allocateConversationId(userId: String): String {
+        val uid = requireUserId(userId)
+        return userDoc(uid).collection("conversations").document().id
+    }
+
+    override suspend fun createConversation(
         userId: String,
         title: String,
-        projectId: String? = null,
-        preview: String = ""
+        projectId: String?,
+        preview: String,
+        conversationId: String?
     ): Result<String> {
         val path = "users/$userId/conversations"
         return try {
             val uid = requireUserId(userId)
-            val docRef = userDoc(uid).collection("conversations").document()
+            val docRef = if (conversationId.isNullOrBlank()) {
+                userDoc(uid).collection("conversations").document()
+            } else {
+                userDoc(uid).collection("conversations").document(conversationId)
+            }
             val cleanTitle = title.trim().take(120).ifBlank { "New Chat" }
             val cleanPreview = preview.trim().take(300)
             val payload = mapOf(
@@ -209,7 +219,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun renameConversation(userId: String, conversationId: String, newTitle: String): Result<Unit> {
+    override suspend fun renameConversation(userId: String, conversationId: String, newTitle: String): Result<Unit> {
         val path = "users/$userId/conversations/$conversationId"
         return try {
             val uid = requireUserId(userId)
@@ -232,7 +242,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun assignConversationToProject(
+    override suspend fun assignConversationToProject(
         userId: String,
         conversationId: String,
         projectId: String?
@@ -257,12 +267,12 @@ class VollerRepository(
         }
     }
 
-    suspend fun updateConversationMeta(
+    override suspend fun updateConversationMeta(
         userId: String,
         conversationId: String,
         preview: String,
         messageCount: Long,
-        newTitle: String? = null
+        newTitle: String?
     ): Result<Unit> {
         val path = "users/$userId/conversations/$conversationId"
         return try {
@@ -285,7 +295,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun deleteConversation(userId: String, conversationId: String): Result<Unit> {
+    override suspend fun deleteConversation(userId: String, conversationId: String): Result<Unit> {
         val path = "users/$userId/conversations/$conversationId"
         return try {
             val uid = requireUserId(userId)
@@ -306,7 +316,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun deleteAllConversations(userId: String): Result<Unit> {
+    override suspend fun deleteAllConversations(userId: String): Result<Unit> {
         val path = "users/$userId/conversations"
         return try {
             val uid = requireUserId(userId)
@@ -325,7 +335,7 @@ class VollerRepository(
 
     // ==================== MESSAGES ====================
 
-    fun observeMessages(userId: String, conversationId: String): Flow<List<ChatMessage>> = flow {
+    override fun observeMessages(userId: String, conversationId: String): Flow<List<ChatMessage>> = flow {
         val uid = requireUserId(userId)
         val path = "users/$uid/conversations/$conversationId/messages"
         emitAll(
@@ -353,15 +363,15 @@ class VollerRepository(
         )
     }
 
-    suspend fun addMessage(
+    override suspend fun addMessage(
         userId: String,
         conversationId: String,
         role: String,
         content: String,
         sequence: Long,
-        attachmentName: String? = null,
-        attachmentType: String? = null,
-        attachmentId: String? = null
+        attachmentName: String?,
+        attachmentType: String?,
+        attachmentId: String?
     ): Result<String> {
         val path = "users/$userId/conversations/$conversationId/messages"
         return try {
@@ -389,7 +399,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun updateMessageContent(
+    override suspend fun updateMessageContent(
         userId: String,
         conversationId: String,
         messageId: String,
@@ -415,7 +425,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun deleteMessagesFromSequence(
+    override suspend fun deleteMessagesFromSequence(
         userId: String,
         conversationId: String,
         fromSequenceExclusive: Long
@@ -445,7 +455,7 @@ class VollerRepository(
 
     // ==================== PROJECTS ====================
 
-    fun observeProjects(userId: String): Flow<List<Project>> = flow {
+    override fun observeProjects(userId: String): Flow<List<Project>> = flow {
         val uid = requireUserId(userId)
         val path = "users/$uid/projects"
         emitAll(
@@ -472,7 +482,7 @@ class VollerRepository(
         )
     }
 
-    suspend fun createProject(
+    override suspend fun createProject(
         userId: String,
         name: String,
         description: String,
@@ -501,7 +511,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun updateProject(
+    override suspend fun updateProject(
         userId: String,
         projectId: String,
         name: String,
@@ -531,7 +541,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun deleteProject(userId: String, projectId: String): Result<Unit> {
+    override suspend fun deleteProject(userId: String, projectId: String): Result<Unit> {
         val path = "users/$userId/projects/$projectId"
         return try {
             val uid = requireUserId(userId)
@@ -547,7 +557,7 @@ class VollerRepository(
 
     // ==================== LIBRARY & UPLOADED IMAGES ====================
 
-    fun observeLibrary(userId: String): Flow<List<LibraryItem>> = flow {
+    override fun observeLibrary(userId: String): Flow<List<LibraryItem>> = flow {
         val uid = requireUserId(userId)
         val path = "users/$uid/library"
         emitAll(
@@ -574,7 +584,7 @@ class VollerRepository(
         )
     }
 
-    suspend fun addLibraryItem(
+    override suspend fun addLibraryItem(
         userId: String,
         fileName: String,
         mimeType: String,
@@ -582,7 +592,8 @@ class VollerRepository(
         sizeBytes: Long,
         extractedSummary: String,
         localVaultKey: String?,
-        conversationId: String?
+        conversationId: String?,
+        rawBytesForCloudStorage: ByteArray?
     ): Result<String> {
         val path = "users/$userId/library"
         return try {
@@ -610,7 +621,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun deleteLibraryItem(userId: String, itemId: String): Result<Unit> {
+    override suspend fun deleteLibraryItem(userId: String, itemId: String): Result<Unit> {
         val path = "users/$userId/library/$itemId"
         return try {
             val uid = requireUserId(userId)
@@ -626,7 +637,7 @@ class VollerRepository(
 
     // ==================== SCHEDULED AI TASKS ====================
 
-    fun observeScheduledTasks(userId: String): Flow<List<ScheduledTask>> = flow {
+    override fun observeScheduledTasks(userId: String): Flow<List<ScheduledTask>> = flow {
         val uid = requireUserId(userId)
         val path = "users/$uid/scheduled_tasks"
         emitAll(
@@ -653,7 +664,7 @@ class VollerRepository(
         )
     }
 
-    suspend fun createScheduledTask(
+    override suspend fun createScheduledTask(
         userId: String,
         title: String,
         prompt: String,
@@ -690,7 +701,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun updateScheduledTask(
+    override suspend fun updateScheduledTask(
         userId: String,
         taskId: String,
         title: String,
@@ -729,7 +740,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun toggleScheduledTask(userId: String, taskId: String, enabled: Boolean): Result<Unit> {
+    override suspend fun toggleScheduledTask(userId: String, taskId: String, enabled: Boolean): Result<Unit> {
         val path = "users/$userId/scheduled_tasks/$taskId"
         return try {
             val uid = requireUserId(userId)
@@ -749,7 +760,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun recordScheduledTaskRun(
+    override suspend fun recordScheduledTaskRun(
         userId: String,
         taskId: String,
         summary: String,
@@ -775,7 +786,7 @@ class VollerRepository(
         }
     }
 
-    suspend fun deleteScheduledTask(userId: String, taskId: String): Result<Unit> {
+    override suspend fun deleteScheduledTask(userId: String, taskId: String): Result<Unit> {
         val path = "users/$userId/scheduled_tasks/$taskId"
         return try {
             val uid = requireUserId(userId)

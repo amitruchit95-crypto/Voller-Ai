@@ -79,6 +79,7 @@ data class LibraryItem(
     val sizeBytes: Long = 0L,
     val extractedSummary: String = "",
     val localVaultKey: String? = null,
+    val storagePath: String? = null,
     val conversationId: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -104,16 +105,17 @@ data class VoiceOption(
     val name: String,
     val gender: String,
     val description: String,
-    val pitch: Float
+    val pitch: Float,
+    val geminiVoiceName: String = "Aoede"
 )
 
 object VollerVoiceCatalog {
     val allVoices: List<VoiceOption> = listOf(
-        VoiceOption("nova", "Nova", "Female", "Natural warm female voice (Default)", 1.03f),
-        VoiceOption("aria", "Aria", "Female", "Expressive & conversational female", 1.08f),
-        VoiceOption("clara", "Clara", "Female", "Clear, composed & articulate female", 0.98f),
-        VoiceOption("orion", "Orion", "Male", "Calm & balanced male voice", 0.90f),
-        VoiceOption("atlas", "Atlas", "Male", "Deep & steady male voice", 0.82f)
+        VoiceOption("nova", "Nova", "Female", "Natural warm female voice (Default)", 1.01f, "Aoede"),
+        VoiceOption("aria", "Aria", "Female", "Expressive & conversational female", 1.04f, "Zephyr"),
+        VoiceOption("clara", "Clara", "Female", "Clear, composed & articulate female", 0.99f, "Kore"),
+        VoiceOption("orion", "Orion", "Male", "Calm & friendly male voice", 0.95f, "Puck"),
+        VoiceOption("atlas", "Atlas", "Male", "Deep & steady male voice", 0.88f, "Charon")
     )
 
     fun findById(id: String): VoiceOption =

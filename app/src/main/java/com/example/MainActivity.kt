@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -12,6 +13,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -33,6 +36,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +47,7 @@ import androidx.core.content.FileProvider
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -51,10 +56,13 @@ import com.example.auth.authStateFlow
 import com.example.auth.performSignOut
 import com.example.data.model.AppDestination
 import com.example.data.model.UiState
+import com.example.data.repository.VollerDataStore
 import com.example.data.repository.VollerRepository
 import com.example.firebase.configureAppCheck
 import com.example.media.AttachmentProcessor
 import com.example.security.EncryptedVault
+import com.example.supabase.SupabaseAuthManager
+import com.example.supabase.SupabaseDataRepository
 import com.example.ui.components.AttachmentBottomSheet
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ChatScreen
@@ -75,59 +83,143 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+
+    private lateinit var encryptedVault: EncryptedVault
+    private lateinit var supabaseAuth: SupabaseAuthManager
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Mandatory Firebase App Check wiring before any Compose UI, ViewModel, or Firebase call
         configureAppCheck(this, intent)
 
+        encryptedVault = EncryptedVault(applicationContext)
+        supabaseAuth = SupabaseAuthManager(applicationContext, encryptedVault)
+        handleIncomingAuthIntent(intent)
+
         enableEdgeToEdge()
         setContent {
-            VollerAppRoot()
+            VollerAppRoot(
+                supabaseAuth = supabaseAuth,
+                encryptedVault = encryptedVault
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.hasExtra("FIREBASE_APPCHECK_DEBUG_TOKEN")) {
+            configureAppCheck(this, intent)
+        }
+        handleIncomingAuthIntent(intent)
+    }
+
+    private fun handleIncomingAuthIntent(intent: Intent?) {
+        val dataUri = intent?.data ?: return
+        if (dataUri.scheme == "vollerai") {
+            lifecycleScope.launch {
+                supabaseAuth.handleAuthCallbackUri(dataUri)
+            }
         }
     }
 }
 
 @Composable
-private fun VollerAppRoot() {
-    val auth = Firebase.auth
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
-    val user = currentUser
+private fun VollerAppRoot(
+    supabaseAuth: SupabaseAuthManager,
+    encryptedVault: EncryptedVault
+) {
+    val firebaseAuth = Firebase.auth
+    val firebaseUser by firebaseAuth.authStateFlow().collectAsStateWithLifecycle(initialValue = firebaseAuth.currentUser)
+    val supabaseSession by supabaseAuth.session.collectAsStateWithLifecycle()
+    val isPasswordRecoveryMode by supabaseAuth.isPasswordRecoveryMode.collectAsStateWithLifecycle()
+    val authBannerMessage by supabaseAuth.authBannerMessage.collectAsStateWithLifecycle()
+    val expiredCallbackError by supabaseAuth.expiredCallbackError.collectAsStateWithLifecycle()
 
-    if (user == null) {
+    // Restore persisted Supabase session on cold start even if Firebase user is null
+    LaunchedEffect(Unit) {
+        if (supabaseSession == null) {
+            supabaseAuth.restoreSession()
+        }
+    }
+
+    val sbSession = supabaseSession
+    val fbUser = firebaseUser
+    val showAuthScreen = isPasswordRecoveryMode || (sbSession == null && fbUser == null)
+
+    if (showAuthScreen) {
         VollerTheme(themeMode = "system") {
-            AuthScreen(onAuthSuccess = {})
+            AuthScreen(
+                supabaseAuth = supabaseAuth,
+                isPasswordRecoveryMode = isPasswordRecoveryMode,
+                authBannerMessage = authBannerMessage,
+                expiredCallbackError = expiredCallbackError,
+                onClearBanner = supabaseAuth::clearBanner,
+                onAuthSuccess = {}
+            )
         }
     } else {
-        key(user.uid) {
-            AuthenticatedWorkspace(currentUserId = user.uid)
+        val activeUserId = sbSession?.userId ?: fbUser!!.uid
+        val isSupabaseActive = sbSession != null
+        val workspaceKey = "${if (isSupabaseActive) "sb" else "fb"}_$activeUserId"
+
+        key(workspaceKey) {
+            AuthenticatedWorkspace(
+                currentUserId = activeUserId,
+                isSupabaseActive = isSupabaseActive,
+                emailVerified = sbSession?.emailVerified ?: (fbUser?.isEmailVerified ?: true),
+                pendingNewEmail = sbSession?.pendingNewEmail,
+                initialDisplayName = sbSession?.displayName ?: fbUser?.displayName,
+                initialEmail = sbSession?.email ?: fbUser?.email,
+                initialPhotoUrl = sbSession?.photoUrl ?: fbUser?.photoUrl?.toString(),
+                supabaseAuth = supabaseAuth,
+                encryptedVault = encryptedVault
+            )
         }
     }
 }
 
 @Composable
-private fun AuthenticatedWorkspace(currentUserId: String) {
+private fun AuthenticatedWorkspace(
+    currentUserId: String,
+    isSupabaseActive: Boolean,
+    emailVerified: Boolean,
+    pendingNewEmail: String?,
+    initialDisplayName: String?,
+    initialEmail: String?,
+    initialPhotoUrl: String?,
+    supabaseAuth: SupabaseAuthManager,
+    encryptedVault: EncryptedVault
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     val viewModel: VollerViewModel = viewModel(
-        key = currentUserId,
+        key = "${if (isSupabaseActive) "sb" else "fb"}_$currentUserId",
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
-                val vault = EncryptedVault(app)
+                val dataStore: VollerDataStore = if (isSupabaseActive) {
+                    SupabaseDataRepository(supabaseAuth)
+                } else {
+                    val databaseId = app.getString(R.string.firestore_database_id)
+                    VollerRepository(FirebaseFirestore.getInstance(databaseId))
+                }
                 VollerViewModel(
-                    repository = VollerRepository(db),
+                    repository = dataStore,
                     aiService = VollerAiService(),
-                    attachmentProcessor = AttachmentProcessor(app, vault),
-                    encryptedVault = vault,
+                    attachmentProcessor = AttachmentProcessor(app, encryptedVault),
+                    encryptedVault = encryptedVault,
                     voiceEngine = VoiceEngine(app),
-                    currentUserId = currentUserId
+                    currentUserId = currentUserId,
+                    supabaseAuth = supabaseAuth,
+                    initialDisplayName = initialDisplayName,
+                    initialEmail = initialEmail,
+                    initialPhotoUrl = initialPhotoUrl
                 )
             }
         }
@@ -142,7 +234,6 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
     val pendingAttachments by viewModel.pendingAttachments.collectAsStateWithLifecycle()
     val uploadProgress by viewModel.uploadProgress.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
-    val streamingText by viewModel.streamingText.collectAsStateWithLifecycle()
     val errorBanner by viewModel.errorBanner.collectAsStateWithLifecycle()
     val statusToast by viewModel.statusToast.collectAsStateWithLifecycle()
     val vaultSizeBytes by viewModel.vaultSizeBytes.collectAsStateWithLifecycle()
@@ -167,8 +258,22 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
     val activeProject = projects.firstOrNull { it.id == activeProjectId }
 
     var showAttachmentSheet by remember { mutableStateOf(false) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val cameraPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences(CAMERA_PENDING_PREFS, Context.MODE_PRIVATE)
+    }
+
+    // Surface email verification / auth banners inside workspace as snackbar
+    val authBanner by supabaseAuth.authBannerMessage.collectAsStateWithLifecycle()
+    LaunchedEffect(authBanner) {
+        if (!authBanner.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(authBanner.orEmpty())
+            supabaseAuth.clearBanner()
+        }
+    }
 
     LaunchedEffect(statusToast) {
         val msg = statusToast
@@ -209,18 +314,49 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { success ->
-        val uri = pendingCameraUri
-        if (success && uri != null) {
+        val uriStr = pendingCameraUriString ?: cameraPrefs.getString(KEY_PENDING_CAMERA_URI, null)
+        val filePath = pendingCameraFilePath ?: cameraPrefs.getString(KEY_PENDING_CAMERA_PATH, null)
+        pendingCameraUriString = null
+        pendingCameraFilePath = null
+        cameraPrefs.edit().clear().commit()
+
+        val uri = uriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val capturedFile = filePath?.let { File(it) }
+        val hasWrittenFile = capturedFile != null && capturedFile.exists() && capturedFile.length() > 0L
+
+        if ((success || hasWrittenFile) && uri != null) {
             viewModel.navigateTo(AppDestination.CHAT)
             viewModel.attachImage(uri)
+        } else {
+            if (capturedFile != null && capturedFile.exists() && capturedFile.length() == 0L) {
+                capturedFile.delete()
+            }
+            if (success) {
+                scope.launch {
+                    snackbarHostState.showSnackbar("Could not read captured photo. Please try again.")
+                }
+            }
         }
-        pendingCameraUri = null
     }
 
-    val launchCameraCapture = {
-        val uri = createTempCameraPhotoUri(context)
-        pendingCameraUri = uri
-        cameraCaptureLauncher.launch(uri)
+    val launchCameraCapture: () -> Unit = {
+        try {
+            val (uri, filePath) = createTempCameraPhotoUri(context)
+            pendingCameraUriString = uri.toString()
+            pendingCameraFilePath = filePath
+            cameraPrefs.edit()
+                .putString(KEY_PENDING_CAMERA_URI, uri.toString())
+                .putString(KEY_PENDING_CAMERA_PATH, filePath)
+                .commit()
+            cameraCaptureLauncher.launch(uri)
+        } catch (_: Exception) {
+            pendingCameraUriString = null
+            pendingCameraFilePath = null
+            cameraPrefs.edit().clear().commit()
+            scope.launch {
+                snackbarHostState.showSnackbar("Unable to open camera on this device.")
+            }
+        }
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -260,7 +396,7 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
         }
     }
 
-    val triggerReelUpload = {
+    val triggerVideoUpload = {
         videoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
     }
 
@@ -276,7 +412,6 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
     VollerTheme(themeMode = userProfile.themeMode) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isWideScreen = maxWidth >= 840.dp
-            val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
             val sidebarComposable: @Composable (onItemSelected: () -> Unit) -> Unit = { closeDrawer ->
                 SidebarDrawerContent(
@@ -312,120 +447,152 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
 
             val mainContent: @Composable () -> Unit = {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    when (destination) {
-                        AppDestination.CHAT -> {
-                            ChatScreen(
-                                showSidebarButton = !isWideScreen,
-                                activeConversation = activeConversation,
-                                activeProject = activeProject,
-                                recentConversations = conversations,
-                                messagesState = messagesState,
-                                inputText = inputText,
-                                pendingAttachments = pendingAttachments,
-                                uploadProgress = uploadProgress,
-                                isGenerating = isGenerating,
-                                streamingText = streamingText,
-                                autoScroll = userProfile.autoScroll,
-                                speakingMessageId = speakingMessageId,
-                                errorBanner = errorBanner,
-                                onOpenSidebar = { scope.launch { drawerState.open() } },
-                                onNewChat = { viewModel.startNewChat() },
-                                onSelectConversation = viewModel::openConversation,
-                                onInputChange = viewModel::updateInputText,
-                                onOpenAttachmentMenu = { showAttachmentSheet = true },
-                                onRemoveAttachment = viewModel::removePendingAttachment,
-                                onSendMessage = viewModel::sendCurrentMessage,
-                                onStopGenerating = viewModel::stopGenerating,
-                                onOpenLiveVoice = viewModel::openLiveVoice,
-                                onRegenerateLast = viewModel::regenerateLastResponse,
-                                onEditMessage = viewModel::editUserMessage,
-                                onToggleSpeak = viewModel::toggleSpeakMessage,
-                                onRetryError = viewModel::retryLastFailedMessage,
-                                onDismissError = viewModel::dismissError,
-                                onCopyToast = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
-                            )
-                        }
-                        AppDestination.LIBRARY -> {
-                            LibraryScreen(
-                                libraryState = libraryState,
-                                onBack = { viewModel.navigateTo(AppDestination.CHAT) },
-                                onUploadDocument = triggerDocumentUpload,
-                                onAskAboutItem = viewModel::askAboutLibraryItem,
-                                onDeleteItem = viewModel::deleteLibraryItem
-                            )
-                        }
-                        AppDestination.PROJECTS -> {
-                            ProjectsScreen(
-                                projectsState = projectsState,
-                                conversations = conversations,
-                                onBack = { viewModel.navigateTo(AppDestination.CHAT) },
-                                onCreateProject = viewModel::createProject,
-                                onUpdateProject = viewModel::updateProject,
-                                onDeleteProject = viewModel::deleteProject,
-                                onStartChatInProject = { projId -> viewModel.startNewChat(projectId = projId) },
-                                onOpenConversation = viewModel::openConversation
-                            )
-                        }
-                        AppDestination.IMAGES -> {
-                            ImagesScreen(
-                                libraryState = libraryState,
-                                loadDecryptedBitmap = viewModel::loadEncryptedImageBitmap,
-                                onBack = { viewModel.navigateTo(AppDestination.CHAT) },
-                                onUploadImage = triggerGalleryImage,
-                                onAskAboutImage = viewModel::askAboutLibraryItem,
-                                onDeleteImage = viewModel::deleteLibraryItem
-                            )
-                        }
-                        AppDestination.SCHEDULED -> {
-                            ScheduledScreen(
-                                tasksState = scheduledTasksState,
-                                runningTaskId = runningTaskId,
-                                onBack = { viewModel.navigateTo(AppDestination.CHAT) },
-                                onCreateTask = viewModel::createScheduledTask,
-                                onUpdateTask = viewModel::updateScheduledTask,
-                                onToggleTask = viewModel::toggleScheduledTask,
-                                onRunNow = viewModel::runScheduledTaskNow,
-                                onDeleteTask = viewModel::deleteScheduledTask
-                            )
-                        }
-                        AppDestination.LIVE_VOICE -> {
-                            LiveVoiceScreen(
-                                voiceId = userProfile.voiceId,
-                                speechRate = userProfile.speechRate,
-                                phase = voicePhase,
-                                soundLevel = voiceSoundLevel,
-                                partialTranscript = voicePartialTranscript,
-                                lastReply = liveVoiceLastReply,
-                                voiceError = liveVoiceError,
-                                onStartListening = viewModel::startLiveVoiceListening,
-                                onInterruptOrToggle = viewModel::interruptOrToggleVoice,
-                                onOpenVoiceSettings = { viewModel.navigateTo(AppDestination.SETTINGS) },
-                                onEndSession = viewModel::endLiveVoice
-                            )
-                        }
-                        AppDestination.SETTINGS -> {
-                            SettingsScreen(
-                                userProfile = userProfile,
-                                vaultSizeBytes = vaultSizeBytes,
-                                onBack = { viewModel.navigateTo(AppDestination.CHAT) },
-                                onSelectVoice = { id -> viewModel.updateSettings(voiceId = id) },
-                                onPreviewVoice = viewModel::previewSelectedVoice,
-                                onChangeSpeechRate = { rate -> viewModel.updateSettings(speechRate = rate) },
-                                onSelectLanguage = { lang -> viewModel.updateSettings(language = lang) },
-                                onSelectTheme = { mode -> viewModel.updateSettings(themeMode = mode) },
-                                onSelectReasoningMode = { r -> viewModel.updateSettings(reasoningMode = r) },
-                                onToggleAutoScroll = { v -> viewModel.updateSettings(autoScroll = v) },
-                                onToggleSaveHistory = { v -> viewModel.updateSettings(saveHistory = v) },
-                                onClearEncryptedCache = viewModel::clearLocalEncryptedCache,
-                                onDeleteAllChats = viewModel::deleteAllChats,
-                                onSignOut = {
-                                    performSignOut(
-                                        credentialManager = credentialManager,
-                                        scope = scope,
-                                        onBeforeSignOut = viewModel::prepareForSignOut
-                                    )
-                                }
-                            )
+                    Crossfade(
+                        targetState = destination,
+                        animationSpec = tween(durationMillis = 150),
+                        label = "destination_crossfade"
+                    ) { activeDest ->
+                        when (activeDest) {
+                            AppDestination.CHAT -> {
+                                ChatScreen(
+                                    showSidebarButton = !isWideScreen,
+                                    activeConversation = activeConversation,
+                                    activeProject = activeProject,
+                                    recentConversations = conversations,
+                                    messagesState = messagesState,
+                                    inputText = inputText,
+                                    pendingAttachments = pendingAttachments,
+                                    uploadProgress = uploadProgress,
+                                    isGenerating = isGenerating,
+                                    streamingTextFlow = viewModel.streamingText,
+                                    autoScroll = userProfile.autoScroll,
+                                    speakingMessageId = speakingMessageId,
+                                    errorBanner = errorBanner,
+                                    loadMessageImageBitmap = viewModel::loadMessageImageBitmap,
+                                    onOpenSidebar = { scope.launch { drawerState.open() } },
+                                    onNewChat = { viewModel.startNewChat() },
+                                    onSelectConversation = viewModel::openConversation,
+                                    onInputChange = viewModel::updateInputText,
+                                    onOpenAttachmentMenu = { showAttachmentSheet = true },
+                                    onRemoveAttachment = viewModel::removePendingAttachment,
+                                    onSendMessage = viewModel::sendCurrentMessage,
+                                    onStopGenerating = viewModel::stopGenerating,
+                                    onOpenLiveVoice = viewModel::openLiveVoice,
+                                    onRegenerateLast = viewModel::regenerateLastResponse,
+                                    onEditMessage = viewModel::editUserMessage,
+                                    onToggleSpeak = viewModel::toggleSpeakMessage,
+                                    onSaveImageToDevice = viewModel::saveMessageImageToDevice,
+                                    onRetryError = viewModel::retryLastFailedMessage,
+                                    onDismissError = viewModel::dismissError,
+                                    onCopyToast = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+                                )
+                            }
+                            AppDestination.LIBRARY -> {
+                                LibraryScreen(
+                                    libraryState = libraryState,
+                                    onBack = { viewModel.navigateTo(AppDestination.CHAT) },
+                                    onUploadDocument = triggerDocumentUpload,
+                                    onAskAboutItem = viewModel::askAboutLibraryItem,
+                                    onDeleteItem = viewModel::deleteLibraryItem
+                                )
+                            }
+                            AppDestination.PROJECTS -> {
+                                ProjectsScreen(
+                                    projectsState = projectsState,
+                                    conversations = conversations,
+                                    onBack = { viewModel.navigateTo(AppDestination.CHAT) },
+                                    onCreateProject = viewModel::createProject,
+                                    onUpdateProject = viewModel::updateProject,
+                                    onDeleteProject = viewModel::deleteProject,
+                                    onStartChatInProject = { projId -> viewModel.startNewChat(projectId = projId) },
+                                    onOpenConversation = viewModel::openConversation
+                                )
+                            }
+                            AppDestination.IMAGES -> {
+                                ImagesScreen(
+                                    libraryState = libraryState,
+                                    loadItemBitmap = viewModel::loadLibraryItemBitmap,
+                                    onBack = { viewModel.navigateTo(AppDestination.CHAT) },
+                                    onUploadImage = triggerGalleryImage,
+                                    onAskAboutImage = viewModel::askAboutLibraryItem,
+                                    onSaveImageToDevice = viewModel::saveLibraryImageToDevice,
+                                    onDeleteImage = viewModel::deleteLibraryItem
+                                )
+                            }
+                            AppDestination.SCHEDULED -> {
+                                ScheduledScreen(
+                                    tasksState = scheduledTasksState,
+                                    runningTaskId = runningTaskId,
+                                    onBack = { viewModel.navigateTo(AppDestination.CHAT) },
+                                    onCreateTask = viewModel::createScheduledTask,
+                                    onUpdateTask = viewModel::updateScheduledTask,
+                                    onToggleTask = viewModel::toggleScheduledTask,
+                                    onRunNow = viewModel::runScheduledTaskNow,
+                                    onDeleteTask = viewModel::deleteScheduledTask
+                                )
+                            }
+                            AppDestination.LIVE_VOICE -> {
+                                LiveVoiceScreen(
+                                    voiceId = userProfile.voiceId,
+                                    speechRate = userProfile.speechRate,
+                                    languageCode = userProfile.language,
+                                    phase = voicePhase,
+                                    soundLevel = voiceSoundLevel,
+                                    partialTranscript = voicePartialTranscript,
+                                    lastReply = liveVoiceLastReply,
+                                    voiceError = liveVoiceError,
+                                    onStartListening = viewModel::startLiveVoiceListening,
+                                    onInterruptOrToggle = viewModel::interruptOrToggleVoice,
+                                    onSelectLanguage = { lang -> viewModel.updateSettings(language = lang) },
+                                    onOpenVoiceSettings = { viewModel.navigateTo(AppDestination.SETTINGS) },
+                                    onEndSession = viewModel::endLiveVoice
+                                )
+                            }
+                            AppDestination.SETTINGS -> {
+                                SettingsScreen(
+                                    userProfile = userProfile,
+                                    vaultSizeBytes = vaultSizeBytes,
+                                    isSupabaseAccount = isSupabaseActive,
+                                    emailVerified = emailVerified,
+                                    pendingNewEmail = pendingNewEmail,
+                                    onBack = { viewModel.navigateTo(AppDestination.CHAT) },
+                                    onSelectVoice = { id -> viewModel.updateSettings(voiceId = id) },
+                                    onPreviewVoice = viewModel::previewSelectedVoice,
+                                    onChangeSpeechRate = { rate -> viewModel.updateSettings(speechRate = rate) },
+                                    onSelectLanguage = { lang -> viewModel.updateSettings(language = lang) },
+                                    onSelectTheme = { mode -> viewModel.updateSettings(themeMode = mode) },
+                                    onSelectReasoningMode = { r -> viewModel.updateSettings(reasoningMode = r) },
+                                    onToggleAutoScroll = { v -> viewModel.updateSettings(autoScroll = v) },
+                                    onToggleSaveHistory = { v -> viewModel.updateSettings(saveHistory = v) },
+                                    onClearEncryptedCache = viewModel::clearLocalEncryptedCache,
+                                    onDeleteAllChats = viewModel::deleteAllChats,
+                                    onUpdateEmail = viewModel::updateAccountEmail,
+                                    onUpdatePassword = viewModel::updateAccountPassword,
+                                    onResendVerification = viewModel::resendAccountVerificationEmail,
+                                    onRefreshAccountStatus = viewModel::refreshAccountStatus,
+                                    onDeleteAccount = { onErr ->
+                                        viewModel.deleteUserAccount(
+                                            onDeleted = {
+                                                performSignOut(
+                                                    credentialManager = credentialManager,
+                                                    scope = scope,
+                                                    supabaseAuth = supabaseAuth,
+                                                    onBeforeSignOut = viewModel::prepareForSignOut
+                                                )
+                                            },
+                                            onError = onErr
+                                        )
+                                    },
+                                    onSignOut = {
+                                        performSignOut(
+                                            credentialManager = credentialManager,
+                                            scope = scope,
+                                            supabaseAuth = supabaseAuth,
+                                            onBeforeSignOut = viewModel::prepareForSignOut
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
 
@@ -465,24 +632,32 @@ private fun AuthenticatedWorkspace(currentUserId: String) {
             if (showAttachmentSheet) {
                 AttachmentBottomSheet(
                     onDismiss = { showAttachmentSheet = false },
-                    onUploadPaperSheet = triggerDocumentUpload,
                     onPickImageGallery = triggerGalleryImage,
                     onCaptureImageCamera = triggerCameraImage,
-                    onShareReel = triggerReelUpload
+                    onUploadDocument = triggerDocumentUpload,
+                    onUploadVideo = triggerVideoUpload
                 )
             }
         }
     }
 }
 
-private fun createTempCameraPhotoUri(context: Context): Uri {
+private const val CAMERA_PENDING_PREFS = "voller_camera_pending"
+private const val KEY_PENDING_CAMERA_URI = "pending_camera_uri"
+private const val KEY_PENDING_CAMERA_PATH = "pending_camera_path"
+
+private fun createTempCameraPhotoUri(context: Context): Pair<Uri, String> {
     val photoDir = File(context.cacheDir, "camera_photos").apply {
         if (!exists()) mkdirs()
     }
     val file = File(photoDir, "voller_capture_${System.currentTimeMillis()}.jpg")
-    return FileProvider.getUriForFile(
+    if (!file.exists()) {
+        runCatching { file.createNewFile() }
+    }
+    val uri = FileProvider.getUriForFile(
         context,
         "${context.packageName}.fileprovider",
         file
     )
+    return uri to file.absolutePath
 }

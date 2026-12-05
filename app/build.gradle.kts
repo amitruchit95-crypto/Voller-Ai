@@ -20,6 +20,11 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Public, non-secret Supabase client configuration (RLS enforces all per-user data security;
+    // never put service_role or sb_secret_* keys in client builds).
+    buildConfigField("String", "SUPABASE_PROJECT_URL", "\"https://mwaojqqispdbwyxkdviy.supabase.co\"")
+    buildConfigField("String", "SUPABASE_PUBLIC_KEY", "\"sb_publishable_7v_A7FSTzGlpMZ9pclssrA_kkEUAscA\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -119,7 +124,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
-  // implementation(libs.okhttp)
+  implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

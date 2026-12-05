@@ -1,15 +1,22 @@
 package com.example.media
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import android.util.LruCache
 import com.example.data.model.PendingAttachment
 import com.example.security.EncryptedVault
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +34,11 @@ class AttachmentProcessor(
     private val encryptedVault: EncryptedVault
 ) {
     private val contentResolver = context.applicationContext.contentResolver
+
+    // In-memory LRU bitmap cache (up to 16 MB) to prevent scroll flicker and repeated decryption
+    private val bitmapCache = object : LruCache<String, Bitmap>(16 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
 
     suspend fun processDocument(uri: Uri, onProgress: (Float) -> Unit): Result<PendingAttachment> =
         withContext(Dispatchers.IO) {
@@ -119,7 +131,7 @@ class AttachmentProcessor(
         withContext(Dispatchers.IO) {
             try {
                 onProgress(0.2f)
-                val meta = queryFileMeta(uri, defaultName = "image_${System.currentTimeMillis()}.jpg")
+                val meta = queryFileMeta(uri, defaultName = "photo_${System.currentTimeMillis()}.jpg")
                 val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: return@withContext Result.failure(IllegalStateException("Unable to read selected image."))
 
@@ -128,15 +140,17 @@ class AttachmentProcessor(
                 }
 
                 onProgress(0.55f)
-                val decoded = decodeScaledBitmap(rawBytes, maxDimension = 1600)
+                val decodedRaw = decodeScaledBitmap(rawBytes, maxDimension = 1024)
                     ?: return@withContext Result.failure(IllegalArgumentException("Unsupported or corrupted image format."))
+                val decoded = applyExifOrientation(decodedRaw, rawBytes)
 
                 val compressedOut = ByteArrayOutputStream()
-                decoded.compress(Bitmap.CompressFormat.JPEG, 88, compressedOut)
+                decoded.compress(Bitmap.CompressFormat.JPEG, 82, compressedOut)
                 val jpegBytes = compressedOut.toByteArray()
 
                 onProgress(0.85f)
                 val vaultKey = encryptedVault.saveEncrypted(jpegBytes, prefix = "img")
+                bitmapCache.put(vaultKey, decoded)
                 onProgress(1.0f)
 
                 Result.success(
@@ -247,9 +261,82 @@ class AttachmentProcessor(
             }
         }
 
+    fun getCachedBitmap(cacheKey: String): Bitmap? = bitmapCache.get(cacheKey)
+
+    fun putCachedBitmap(cacheKey: String, bitmap: Bitmap) {
+        bitmapCache.put(cacheKey, bitmap)
+    }
+
     suspend fun loadEncryptedBitmap(vaultKey: String): Bitmap? = withContext(Dispatchers.IO) {
+        bitmapCache.get(vaultKey)?.let { return@withContext it }
         val bytes = encryptedVault.readDecrypted(vaultKey) ?: return@withContext null
-        decodeScaledBitmap(bytes, maxDimension = 1280)
+        decodeScaledBitmap(bytes, maxDimension = 1280)?.also { bmp ->
+            bitmapCache.put(vaultKey, bmp)
+        }
+    }
+
+    suspend fun decodeBytesAndCache(cacheKey: String, bytes: ByteArray): Bitmap? = withContext(Dispatchers.IO) {
+        bitmapCache.get(cacheKey)?.let { return@withContext it }
+        decodeScaledBitmap(bytes, maxDimension = 1280)?.also { bmp ->
+            bitmapCache.put(cacheKey, bmp)
+        }
+    }
+
+    /**
+     * Encrypts and stores a freshly generated AI image into the local AES-256-GCM vault
+     * and returns (vaultKey, jpegBytes) for optional private Supabase Storage backup.
+     */
+    suspend fun saveGeneratedImageToVault(bitmap: Bitmap): Pair<String, ByteArray> = withContext(Dispatchers.IO) {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        val jpegBytes = out.toByteArray()
+        val vaultKey = encryptedVault.saveEncrypted(jpegBytes, prefix = "gen_img")
+        bitmapCache.put(vaultKey, bitmap)
+        vaultKey to jpegBytes
+    }
+
+    /**
+     * Saves a generated image directly to the device gallery via Android MediaStore
+     * without requiring broad legacy storage permissions.
+     */
+    suspend fun saveImageToDeviceGallery(bitmap: Bitmap, titleHint: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val safeBase = titleHint.lowercase()
+                .replace(Regex("[^a-z0-9]+"), "_")
+                .trim('_')
+                .take(32)
+                .ifBlank { "voller_ai_image" }
+            val fileName = "${safeBase}_${System.currentTimeMillis()}.png"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/VollerAI")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+            val uri = contentResolver.insert(collection, values)
+                ?: return@withContext Result.failure(IllegalStateException("Unable to create image entry in gallery."))
+            contentResolver.openOutputStream(uri)?.use { stream ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                    throw IllegalStateException("Failed to write image bytes.")
+                }
+            } ?: return@withContext Result.failure(IllegalStateException("Unable to open gallery output stream."))
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                contentResolver.update(uri, done, null, null)
+            }
+            Result.success("Saved to Pictures/VollerAI/$fileName")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed saving image to gallery", e)
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Failed to save image to device."))
+        }
     }
 
     private fun resolveDocumentMime(uri: Uri, fileName: String): String? {
@@ -348,6 +435,36 @@ class AttachmentProcessor(
         val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
         return scaleBitmap(decoded, maxDimension)
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, rawBytes: ByteArray): Bitmap {
+        return try {
+            val exif = ExifInterface(ByteArrayInputStream(rawBytes))
+            val orientation = exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+                else -> return bitmap
+            }
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (_: Exception) {
+            bitmap
+        }
     }
 
     private fun scaleBitmap(bitmap: Bitmap, maxDimension: Int): Bitmap {

@@ -10,6 +10,8 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
+import com.example.supabase.SupabaseAuthManager
+import com.example.supabase.SupabaseConfig
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -55,9 +57,10 @@ fun attemptAutoSignIn(
     credentialManager: CredentialManager,
     onAuthSuccess: () -> Unit,
     onUnauthenticated: () -> Unit,
-    scope: CoroutineScope
+    scope: CoroutineScope,
+    supabaseAuth: SupabaseAuthManager? = null
 ) {
-    if (Firebase.auth.currentUser != null) {
+    if (Firebase.auth.currentUser != null || supabaseAuth?.session?.value != null) {
         onAuthSuccess()
         return
     }
@@ -82,6 +85,10 @@ fun attemptAutoSignIn(
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                if (supabaseAuth != null && SupabaseConfig.isConfigured) {
+                    runCatching { supabaseAuth.signInWithGoogleIdToken(token) }
+                        .onFailure { Log.w(TAG, "Optional Supabase Google link skipped: ${it.message}") }
+                }
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
@@ -94,6 +101,7 @@ fun attemptAutoSignIn(
 
 /**
  * Interactive Google Sign-In using GetSignInWithGoogleOption (single option per request for API 36).
+ * Preserves Firebase Google Sign-In and exchanges the Google ID token with Supabase Auth when enabled.
  */
 fun onGoogleSignInClicked(
     context: Context,
@@ -101,7 +109,8 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: () -> Unit = {},
+    supabaseAuth: SupabaseAuthManager? = null
 ) {
     val clientId = try {
         context.getString(R.string.default_web_client_id)
@@ -124,6 +133,11 @@ fun onGoogleSignInClicked(
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                if (supabaseAuth != null && SupabaseConfig.isConfigured) {
+                    supabaseAuth.signInWithGoogleIdToken(token).onFailure { err ->
+                        Log.w(TAG, "Supabase Google OAuth exchange unavailable; continuing with Firebase session: ${err.message}")
+                    }
+                }
                 onAuthSuccess()
             } else {
                 onAuthError("Unexpected credential type received from Google Sign-In.")
@@ -139,11 +153,12 @@ fun onGoogleSignInClicked(
 }
 
 /**
- * Secure Sign-Out wrapped in NonCancellable so Credential Manager state clears before auth.signOut().
+ * Secure Sign-Out wrapped in NonCancellable so Credential Manager state clears before auth sign-outs.
  */
 fun performSignOut(
     credentialManager: CredentialManager,
     scope: CoroutineScope,
+    supabaseAuth: SupabaseAuthManager? = null,
     onBeforeSignOut: () -> Unit = {},
     onSignOutComplete: () -> Unit = {}
 ) {
@@ -155,6 +170,7 @@ fun performSignOut(
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to clear credential state: ${e.message}")
             } finally {
+                runCatching { supabaseAuth?.signOut() }
                 Firebase.auth.signOut()
                 onSignOutComplete()
             }

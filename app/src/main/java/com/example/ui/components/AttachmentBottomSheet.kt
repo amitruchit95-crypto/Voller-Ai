@@ -45,19 +45,19 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 
 /**
- * Plus (+) Attachment Bottom Sheet containing EXACTLY three primary options:
- * 1. Upload Paper / Sheet
- * 2. Share Image (Gallery or Camera)
- * 3. Share Reel
+ * Plus (+) Attachment Bottom Sheet with 3 actions:
+ * 1. Upload Image (Gallery or Camera)
+ * 2. Upload Document (PDF, DOC, DOCX, TXT)
+ * 3. Upload Video (Reels & short videos)
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AttachmentBottomSheet(
     onDismiss: () -> Unit,
-    onUploadPaperSheet: () -> Unit,
     onPickImageGallery: () -> Unit,
     onCaptureImageCamera: () -> Unit,
-    onShareReel: () -> Unit
+    onUploadDocument: () -> Unit,
+    onUploadVideo: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showImageSourceChoices by remember { mutableStateOf(false) }
@@ -84,19 +84,7 @@ fun AttachmentBottomSheet(
                 modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
             )
 
-            // Option 1: Upload Paper / Sheet
-            AttachmentOptionRow(
-                icon = Icons.Outlined.Description,
-                title = stringResource(R.string.attach_paper_title),
-                subtitle = stringResource(R.string.attach_paper_desc),
-                tag = "attach_option_paper",
-                onClick = {
-                    onDismiss()
-                    onUploadPaperSheet()
-                }
-            )
-
-            // Option 2: Share Image (expands Gallery / Camera choice cleanly)
+            // Option 1: Upload Image (expands Gallery / Camera)
             AttachmentOptionRow(
                 icon = Icons.Outlined.Image,
                 title = stringResource(R.string.attach_image_title),
@@ -155,15 +143,27 @@ fun AttachmentBottomSheet(
                 }
             }
 
-            // Option 3: Share Reel
+            // Option 3: Upload Document
+            AttachmentOptionRow(
+                icon = Icons.Outlined.Description,
+                title = stringResource(R.string.attach_paper_title),
+                subtitle = stringResource(R.string.attach_paper_desc),
+                tag = "attach_option_document",
+                onClick = {
+                    onDismiss()
+                    onUploadDocument()
+                }
+            )
+
+            // Option 4: Upload Video
             AttachmentOptionRow(
                 icon = Icons.Outlined.VideoLibrary,
                 title = stringResource(R.string.attach_reel_title),
                 subtitle = stringResource(R.string.attach_reel_desc),
-                tag = "attach_option_reel",
+                tag = "attach_option_video",
                 onClick = {
                     onDismiss()
-                    onShareReel()
+                    onUploadVideo()
                 }
             )
         }

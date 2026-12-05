@@ -37,8 +37,11 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.ClosedCaption
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.data.model.VollerLanguages
 import com.example.data.model.VollerVoiceCatalog
 import com.example.voice.LiveVoicePhase
 import kotlin.math.PI
@@ -74,6 +78,7 @@ import kotlin.math.sin
 fun LiveVoiceScreen(
     voiceId: String,
     speechRate: Double,
+    languageCode: String,
     phase: LiveVoicePhase,
     soundLevel: Float,
     partialTranscript: String,
@@ -81,6 +86,7 @@ fun LiveVoiceScreen(
     voiceError: String?,
     onStartListening: () -> Unit,
     onInterruptOrToggle: () -> Unit,
+    onSelectLanguage: (String) -> Unit,
     onOpenVoiceSettings: () -> Unit,
     onEndSession: () -> Unit
 ) {
@@ -130,37 +136,89 @@ fun LiveVoiceScreen(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Top bar with active voice pill & captions toggle
+            val activeLang = remember(languageCode) { VollerLanguages.findByCode(languageCode) }
+            var showLangMenu by remember { mutableStateOf(false) }
+
+            // Top bar with active voice pill, quick language selector & captions toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .clickable(onClick = onOpenVoiceSettings)
-                        .testTag("live_voice_settings_pill")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .clickable(onClick = onOpenVoiceSettings)
+                            .testTag("live_voice_settings_pill")
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Tune,
-                            contentDescription = "Voice settings",
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "${activeVoice.name} • ${String.format("%.2gx", speechRate)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Tune,
+                                contentDescription = "Voice settings",
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${activeVoice.name} • ${String.format("%.2gx", speechRate)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    Box {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { showLangMenu = true }
+                                .testTag("live_voice_language_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = "Spoken language",
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = activeLang.label.substringBefore(" ("),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showLangMenu,
+                            onDismissRequest = { showLangMenu = false }
+                        ) {
+                            VollerLanguages.allLanguages.forEach { lang ->
+                                DropdownMenuItem(
+                                    text = { Text(lang.label) },
+                                    onClick = {
+                                        showLangMenu = false
+                                        onSelectLanguage(lang.code)
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -350,7 +408,7 @@ private fun MonochromeSoundWaveVisualizer(
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "voice_wave")
-    val wavePhase by infiniteTransition.animateFloat(
+    val wavePhaseState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
@@ -359,14 +417,14 @@ private fun MonochromeSoundWaveVisualizer(
         ),
         label = "wave_angle"
     )
-    val smoothLevel by animateFloatAsState(
+    val smoothLevelState = animateFloatAsState(
         targetValue = when (phase) {
             LiveVoicePhase.LISTENING -> soundLevel.coerceIn(0.18f, 1f)
-            LiveVoicePhase.SPEAKING -> 0.65f
-            LiveVoicePhase.THINKING -> 0.32f
+            LiveVoicePhase.SPEAKING -> soundLevel.coerceIn(0.24f, 1f)
+            LiveVoicePhase.THINKING -> 0.30f
             LiveVoicePhase.IDLE -> 0.08f
         },
-        animationSpec = spring(stiffness = 280f),
+        animationSpec = spring(stiffness = 320f),
         label = "smooth_level"
     )
 
@@ -374,6 +432,8 @@ private fun MonochromeSoundWaveVisualizer(
     val subtleRingColor = MaterialTheme.colorScheme.outline
 
     Canvas(modifier = modifier) {
+        val wavePhase = wavePhaseState.value
+        val smoothLevel = smoothLevelState.value
         val center = Offset(size.width / 2f, size.height / 2f)
         val baseRadius = size.minDimension * 0.28f
 
